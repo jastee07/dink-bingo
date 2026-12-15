@@ -4,7 +4,6 @@ import net.runelite.client.game.ItemManager;
 import net.runelite.client.ui.ColorScheme;
 import net.runelite.client.ui.FontManager;
 import net.runelite.client.ui.PluginPanel;
-import net.runelite.client.util.SwingUtil;
 import org.jetbrains.annotations.Nullable;
 
 import javax.inject.Inject;
@@ -204,12 +203,11 @@ public class BingoPanel extends PluginPanel {
      */
     private volatile int renderCount;
 
-    /**
-     * The newest screen anyone has asked for. Row removal runs events already on the queue,
-     * so a screen requested later can be painted from inside an earlier one; the earlier one
-     * then has to leave that screen alone.
-     */
+    /** The newest board/message screen anyone has asked for; stale renders skip themselves. */
     private final AtomicInteger renderGeneration = new AtomicInteger();
+
+    /** The newest system-check render or reset anyone has asked for; stale ones skip themselves. */
+    private final AtomicInteger checkRenderGeneration = new AtomicInteger();
 
     private volatile int checkRenderCount;
 
@@ -279,9 +277,7 @@ public class BingoPanel extends PluginPanel {
         checkScrollPane.getViewport().setBackground(ColorScheme.DARK_GRAY_COLOR);
         checkScrollPane.getVerticalScrollBar().setUnitIncrement(16);
         // The view can be opened before the plugin has published anything, and an empty panel
-        // is indistinguishable from a report that found nothing to say. Populated directly
-        // rather than through drawCheckRows: there is nothing to tear down yet, and the
-        // teardown is the part that belongs to the EDT.
+        // is indistinguishable from a report that found nothing to say.
         populateCheckRows(null);
 
         JPanel footer = new JPanel(new BorderLayout(0, 4));
@@ -447,8 +443,8 @@ public class BingoPanel extends PluginPanel {
         updateFiltersToggle();
         clearFiltersButton.setEnabled(currentFilter().isActive());
         if (showingBoard) {
-            renderOnEdt(renderGeneration.get(), lastBoard, lastConfigured, lastBoardView,
-                lastHideCompletedTiles);
+            renderOnEdt(renderGeneration.incrementAndGet(), lastBoard, lastConfigured,
+                lastBoardView, lastHideCompletedTiles);
         }
     }
 
@@ -607,13 +603,29 @@ public class BingoPanel extends PluginPanel {
      */
     public void renderSystemCheck(SystemStatus status) {
         SystemCheck check = SystemCheck.evaluate(status);
-        SwingUtilities.invokeLater(() -> applySystemCheck(check));
+        scheduleCheck(generation -> applySystemCheck(generation, check));
     }
 
-    private void applySystemCheck(SystemCheck check) {
+    private void scheduleCheck(IntConsumer screen) {
+        int generation = checkRenderGeneration.incrementAndGet();
+        SwingUtilities.invokeLater(() -> {
+            if (generation == checkRenderGeneration.get()) {
+                screen.accept(generation);
+            }
+        });
+    }
+
+    private void applySystemCheck(int generation, SystemCheck check) {
+        if (generation != checkRenderGeneration.get()) {
+            return;
+        }
+        clearRows(checkPanel);
+        if (generation != checkRenderGeneration.get()) {
+            return;
+        }
         lastCheck = check;
         updateSystemCheckButton();
-        drawCheckRows(check);
+        populateCheckRows(check);
     }
 
     /**
@@ -674,12 +686,6 @@ public class BingoPanel extends PluginPanel {
         systemCheckButton.setForeground(state == SystemCheck.State.FAILED
             || state == SystemCheck.State.WARNING
             ? stateColor(state) : defaultButtonColor);
-    }
-
-    /** {@code null} before anything has been checked, which is not the same as nothing wrong. */
-    private void drawCheckRows(@Nullable SystemCheck check) {
-        SwingUtil.fastRemoveAll(checkPanel);
-        populateCheckRows(check);
     }
 
     private void populateCheckRows(@Nullable SystemCheck check) {
@@ -766,11 +772,15 @@ public class BingoPanel extends PluginPanel {
      * still reading "System check -- ready" would be describing a run that has ended.
      */
     public void resetSystemCheck() {
-        SwingUtilities.invokeLater(() -> {
+        scheduleCheck(generation -> {
+            clearRows(checkPanel);
+            if (generation != checkRenderGeneration.get()) {
+                return;
+            }
             lastCheck = null;
             setSystemCheckVisible(false);
             updateSystemCheckButton();
-            drawCheckRows(null);
+            populateCheckRows(null);
         });
     }
 
@@ -903,13 +913,7 @@ public class BingoPanel extends PluginPanel {
         scheduleScreen(generation -> renderMessage(generation, "Couldn't load board", reason));
     }
 
-    /**
-     * Run one screen on the event thread unless a newer screen was requested first.
-     * <p>
-     * The generation is taken before the task is queued, so a screen that
-     * {@link SwingUtil#fastRemoveAll} runs early still counts as newer than the one that
-     * pumped it.
-     */
+    /** Run one screen on the event thread unless a newer screen was requested first. */
     private void scheduleScreen(IntConsumer screen) {
         int generation = renderGeneration.incrementAndGet();
         SwingUtilities.invokeLater(() -> {
@@ -917,6 +921,16 @@ public class BingoPanel extends PluginPanel {
                 screen.accept(generation);
             }
         });
+    }
+
+    /**
+     * Removes every row on the EDT without pumping the Swing event queue.
+     * {@code SwingUtil.fastRemoveAll} enters a nested event loop between child removals, which
+     * lets a later render run inside an earlier one and then get painted over.
+     */
+    private static void clearRows(JPanel panel) {
+        assert SwingUtilities.isEventDispatchThread();
+        panel.removeAll();
     }
 
     private void renderOnEdt(
@@ -946,14 +960,11 @@ public class BingoPanel extends PluginPanel {
             return;
         }
 
-        // The rows are on screen from here, which is what a filter change on this thread consults.
-        showingBoard = true;
-        SwingUtil.fastRemoveAll(itemsPanel);
-        // Removing the old rows runs every event already queued, including a screen requested
-        // after this one. That screen is the one the player asked for last.
+        clearRows(itemsPanel);
         if (generation != renderGeneration.get()) {
             return;
         }
+        showingBoard = true;
 
         headerLabel.setText(boardText(staleReason == null
             ? board.getTeam() : board.getTeam() + " \u2014 not live"));
@@ -1122,12 +1133,11 @@ public class BingoPanel extends PluginPanel {
         if (generation != renderGeneration.get()) {
             return;
         }
-        // A message screen has no rows for a filter change to redraw.
-        showingBoard = false;
-        SwingUtil.fastRemoveAll(itemsPanel);
+        clearRows(itemsPanel);
         if (generation != renderGeneration.get()) {
             return;
         }
+        showingBoard = false;
         headerLabel.setText(header);
         statusLabel.setForeground(LIVE_STATUS_COLOR);
         statusLabel.setText(status);
@@ -1194,14 +1204,7 @@ public class BingoPanel extends PluginPanel {
         this.clock = clock;
     }
 
-    /**
-     * How many renders have finished. A test seam, and one the panel cannot do without.
-     * <p>
-     * {@code SwingUtil.fastRemoveAll} pumps pending events while it tears down the old rows,
-     * so a task queued behind a render can be run from inside it, with the previous board
-     * still half on screen. Counting completed renders is what lets a test wait for the rows
-     * it asked for instead of reading the ones being taken apart.
-     */
+    /** Completed board/message render count, for tests waiting on asynchronous EDT renders. */
     int renderCount() {
         return renderCount;
     }
