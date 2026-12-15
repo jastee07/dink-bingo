@@ -10,6 +10,8 @@ import javax.swing.ScrollPaneConstants;
 import javax.swing.SwingUtilities;
 import java.awt.BorderLayout;
 import java.awt.Component;
+import java.awt.event.ContainerAdapter;
+import java.awt.event.ContainerEvent;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -181,25 +183,36 @@ class BingoPanelTest {
         BingoBoard board = new BingoBoard("Team One", tiles(), true);
         render(panel, board, BoardView.NAMED_TILES, false);
 
-        // The first row's removal asks for the error. The rows after it are what actually
-        // run that request, because row removal pumps the queue once per row.
         boolean[] requested = {false};
-        onEdt(() -> itemList(panel).add(new JPanel() {
-            @Override
-            public void removeNotify() {
-                super.removeNotify();
-                if (requested[0]) {
-                    return;
-                }
-                requested[0] = true;
-                panel.renderLoadError("bad_token");
+        Runnable triggerLoadError = () -> {
+            if (requested[0]) {
+                return;
             }
-        }, 0));
+            requested[0] = true;
+            panel.renderLoadError("bad_token");
+        };
+        onEdt(() -> {
+            JPanel list = itemList(panel);
+            list.addContainerListener(new ContainerAdapter() {
+                @Override
+                public void componentRemoved(ContainerEvent e) {
+                    triggerLoadError.run();
+                }
+            });
+            list.add(new JPanel() {
+                @Override
+                public void removeNotify() {
+                    super.removeNotify();
+                    triggerLoadError.run();
+                }
+            }, 0);
+        });
 
         int before = panel.renderCount();
         panel.render(board, true, BoardView.NAMED_TILES, false);
         awaitRender(panel, before);
 
+        assertTrue(requested[0], "row removal should have triggered the superseding error");
         assertEquals("", panel.freshnessText());
         assertEquals("Couldn't load board", headerText(panel));
     }
@@ -679,14 +692,7 @@ class BingoPanelTest {
         SwingUtilities.invokeAndWait(action);
     }
 
-    /**
-     * Hand the panel a board and wait for the rows to actually be on screen.
-     * <p>
-     * Waiting on the event queue is not enough. RuneLite's {@code SwingUtil.fastRemoveAll}
-     * pumps pending events as it strips the old rows, so anything queued behind a render can
-     * be run from inside it, while the previous board is half dismantled. The panel's own
-     * count of finished renders is the only thing that says the new rows are there.
-     */
+    /** Hand the panel a board and wait for the asynchronous EDT render to finish. */
     private static void render(
         BingoPanel panel,
         BingoBoard board,
@@ -1081,6 +1087,142 @@ class BingoPanelTest {
             text.toString());
     }
 
+    @Test
+    void aCheckRequestedDuringRowRemovalIsTheOneThatStays() throws Exception {
+        BingoPanel panel = panel();
+        renderCheck(panel, readyStatus().build());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+
+        boolean[] requested = {false};
+        Runnable triggerNewerCheck = () -> {
+            if (requested[0]) {
+                return;
+            }
+            requested[0] = true;
+            panel.renderSystemCheck(readyStatus().build());
+        };
+        onEdt(() -> {
+            JPanel list = checkList(panel);
+            list.addContainerListener(new ContainerAdapter() {
+                @Override
+                public void componentRemoved(ContainerEvent e) {
+                    triggerNewerCheck.run();
+                }
+            });
+            list.add(new JPanel() {
+                @Override
+                public void removeNotify() {
+                    super.removeNotify();
+                    triggerNewerCheck.run();
+                }
+            }, 0);
+        });
+
+        int before = panel.checkRenderCount();
+        panel.renderSystemCheck(readyStatus().fetch(SystemStatus.Fetch.CHECKING).build());
+        awaitCheck(panel, before);
+
+        assertTrue(requested[0], "row removal should have triggered the superseding check");
+        List<String> text = checkRowText(panel);
+        assertTrue(text.stream().anyMatch(line -> line.contains("Answered")), text.toString());
+        assertTrue(text.stream().noneMatch(line -> line.contains("Contacting the backend")),
+            text.toString());
+
+        onEdt(() -> panel.setSystemCheckVisible(false));
+        assertEquals("System check \u2014 ready", panel.systemCheckButtonText());
+    }
+
+    @Test
+    void aResetRequestedDuringCheckRowRemovalIsNotOverwritten() throws Exception {
+        BingoPanel panel = panel();
+        renderCheck(panel, readyStatus().build());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+
+        boolean[] requested = {false};
+        Runnable triggerReset = () -> {
+            if (requested[0]) {
+                return;
+            }
+            requested[0] = true;
+            panel.resetSystemCheck();
+        };
+        onEdt(() -> {
+            JPanel list = checkList(panel);
+            list.addContainerListener(new ContainerAdapter() {
+                @Override
+                public void componentRemoved(ContainerEvent e) {
+                    triggerReset.run();
+                }
+            });
+            list.add(new JPanel() {
+                @Override
+                public void removeNotify() {
+                    super.removeNotify();
+                    triggerReset.run();
+                }
+            }, 0);
+        });
+
+        int before = panel.checkRenderCount();
+        panel.renderSystemCheck(readyStatus().fetch(SystemStatus.Fetch.CHECKING).build());
+        awaitCheck(panel, before);
+
+        assertTrue(requested[0], "row removal should have triggered the reset");
+        assertFalse(panel.isShowingSystemCheck());
+        assertEquals("System check", panel.systemCheckButtonText());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        List<String> text = checkRowText(panel);
+        assertTrue(text.stream().anyMatch(line -> line.contains("Nothing has been checked yet")),
+            text.toString());
+    }
+
+    @Test
+    void aScreenRequestedDuringFilterRedrawIsTheOneThatStays() throws Exception {
+        BingoPanel panel = panel();
+        panel.markRefreshSucceeded();
+        BingoBoard board = new BingoBoard("Team One", tiles(), true);
+        render(panel, board, BoardView.NAMED_TILES, false);
+
+        boolean[] requested = {false};
+        Runnable triggerLoadError = () -> {
+            if (requested[0]) {
+                return;
+            }
+            requested[0] = true;
+            panel.renderLoadError("bad_token");
+        };
+        onEdt(() -> {
+            JPanel list = itemList(panel);
+            list.addContainerListener(new ContainerAdapter() {
+                @Override
+                public void componentRemoved(ContainerEvent e) {
+                    triggerLoadError.run();
+                }
+            });
+            list.add(new JPanel() {
+                @Override
+                public void removeNotify() {
+                    super.removeNotify();
+                    triggerLoadError.run();
+                }
+            }, 0);
+        });
+
+        int before = panel.renderCount();
+        onEdt(() -> panel.setSearch("whip"));
+        awaitRender(panel, before);
+
+        assertTrue(requested[0], "row removal should have triggered the superseding error");
+        assertEquals("", panel.freshnessText());
+        assertEquals("Couldn't load board", headerText(panel));
+    }
+
+    private static JPanel checkList(BingoPanel panel) {
+        JScrollPane pane = (JScrollPane) ((BorderLayout) panel.getLayout())
+            .getLayoutComponent(BorderLayout.CENTER);
+        return (JPanel) pane.getViewport().getView();
+    }
+
     /** A status with everything working, for tests to break one thing at a time. */
     private static SystemStatus.Builder readyStatus() {
         return SystemStatus.builder()
@@ -1095,10 +1237,7 @@ class BingoPanelTest {
             .lootTracker(SystemStatus.Presence.RUNNING);
     }
 
-    /**
-     * Hand the panel a status and wait for the report to actually be on screen, for the same
-     * reason {@link #render} waits: {@code fastRemoveAll} pumps the queue as it works.
-     */
+    /** Hand the panel a status and wait for the asynchronous EDT render to finish. */
     private static void renderCheck(BingoPanel panel, SystemStatus status) throws Exception {
         int before = panel.checkRenderCount();
         panel.renderSystemCheck(status);
@@ -1113,11 +1252,14 @@ class BingoPanelTest {
 
     private static void awaitCheck(BingoPanel panel, int before) throws Exception {
         long deadline = System.currentTimeMillis() + 10_000;
+        int last = -1;
         while (System.currentTimeMillis() < deadline) {
-            flush();
-            if (panel.checkRenderCount() > before) {
+            int now = panel.checkRenderCount();
+            if (now > before && now == last) {
                 return;
             }
+            last = now;
+            flush();
             Thread.sleep(1);
         }
         throw new AssertionError("the report never rendered");
