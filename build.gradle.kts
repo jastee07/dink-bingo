@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     java
 }
@@ -39,16 +41,24 @@ dependencies {
 
     // mocking and test injection used by runelite client
     testImplementation(group = "org.mockito", name = "mockito-core", version = "4.11.0") // runelite uses 3.1.0
-    testImplementation(group = "com.google.inject.extensions", name = "guice-testlib", version = "4.1.0") {
+    testImplementation(group = "com.google.inject.extensions", name = "guice-testlib", version = "7.0.0") {
         exclude(group = "com.google.inject", module = "guice") // already provided by runelite client
     }
 
     // okhttp is provided by the runelite client at runtime; mockwebserver is test-only
-    testImplementation(group = "com.squareup.okhttp3", name = "mockwebserver", version = "3.14.9")
+    testImplementation(group = "com.squareup.okhttp3", name = "mockwebserver", version = "5.5.0")
 }
 
 group = "dinkbingo"
-version = "1.0.0"
+
+// The Plugin Hub reads runelite-plugin.properties, so that file is the single source of
+// truth for the version. Gradle mirrors it instead of declaring its own, which keeps a
+// release to one edited line and stops archive metadata from disagreeing with what ships.
+version = Properties().apply {
+    val pluginProperties = file("runelite-plugin.properties")
+    pluginProperties.inputStream().use { load(it) }
+}.getProperty("version")?.trim()?.takeIf { it.isNotEmpty() }
+    ?: error("runelite-plugin.properties must declare a non-empty version")
 
 tasks.withType<JavaCompile> {
     options.encoding = "UTF-8"

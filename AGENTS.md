@@ -4,7 +4,8 @@
 
 Bingo with Dink Notifications is a Java 11 RuneLite Plugin Hub plugin. It detects bingo-board loot from
 RuneLite events, asks a deployed Google Apps Script to atomically claim the tile, and posts
-a `PluginMessage("dink", "notify", ...)` only when the backend returns `claimed`. Dink owns
+a `PluginMessage("dink", "notify", ...)` only when the backend accepts the claim, meaning it
+returns `claimed` for a completed tile or `progress` for a credited contribution. Dink owns
 the Discord webhook POST and screenshot capture.
 
 Do not turn this into a Dink fork or post directly to Discord from the plugin. Keeping the
@@ -19,7 +20,9 @@ the normal Dink configuration and capture behavior.
 - `BingoAnnouncer.java`: Dink external-plugin payload; this is the screenshot/Discord boundary.
 - `BingoPanel.java`: sidebar board and refresh control.
 - `BingoConfig.java`: user-facing connection, detection, and announcement settings.
-- `BingoResponses.java`, `BingoBoard.java`, `BingoItem.java`: wire and view models.
+- `BingoErrors.java`: the one mapping from a backend `error` value to player-facing wording,
+  shared by the sidebar and the claim chat line so the two cannot drift.
+- `BingoResponses.java`, `BingoBoard.java`, `BingoItem.java`, `BoardResult.java`: wire and view models.
 - `src/test/java/dinkbingo/`: focused JUnit/Mockito tests plus the side-loaded client main.
 - `backend/Code.gs`: Apps Script backend and spreadsheet schema.
 - `backend/README.md`: organizer deployment and destructive claim smoke tests.
@@ -31,6 +34,16 @@ the normal Dink configuration and capture behavior.
 message contract, but it is a separate project. Do not edit it unless the task explicitly
 requires a Dink change.
 
+## Branches
+
+`develop` is the integration branch. Open pull requests against it, not against `main`.
+
+`main` is reserved as the release branch and takes merges from `develop`, never directly from a
+feature branch. Do not retarget a pull request at `main` without being asked to.
+
+CI runs on every pull request whatever its base, and on pushes to both `main` and `develop`, so
+work that lands on the integration branch is still covered.
+
 ## Safe workflow
 
 Run from the repository root:
@@ -38,6 +51,12 @@ Run from the repository root:
 ```bash
 ./gradlew test
 ```
+
+The Gradle wrapper stays on 8.x. Gradle 9 requires a JVM of 17 or later to run, and the
+Plugin Hub builds this plugin on Java 11, so a 9.x wrapper cannot build here no matter what
+the local JDK is. Dependabot is configured to skip major wrapper bumps for this reason; do
+not raise the wrapper to 9.x, and do not "fix" the resulting failure by bumping CI's JDK,
+which leaves the Plugin Hub build broken while turning CI green.
 
 The build intentionally excludes `mavenLocal()`; do not add it. A stale local RuneLite module
 can shadow Maven Central and break native dependency resolution.
@@ -74,17 +93,23 @@ Before making the test claim:
 
 The curl examples in `backend/README.md` are not read-only except `ping` and `board`.
 Claim, replay, concurrency, and unclaim requests mutate the deployed sheet and may trigger a
-backend Discord post when `announce_from_backend=true`. Do not run them against a live event
-without explicit authorization and a reversible test tile/team.
+live event's Claims and Audit rows. Do not run them against a live event without explicit
+authorization and a reversible test tile/team.
 
 ## Invariants to preserve
 
-- Announce only a `claimed` response; never announce `duplicate` or failures. A replay returned
+- Announce only an accepted outcome, meaning `claimed` or `progress`; never announce
+  `duplicate`, `not_on_team`, `not_on_board`, `event_closed`, or errors. A replay returned
   to the original in-flight client operation is announced because the earlier HTTP response was
   lost and therefore never reached Dink.
-- Reuse the same `claimId` across retries.
+- Reuse the same `claimId` across retries. One `claimId` names one logical operation, and its
+  outcome must not change between attempts: accepted contributions replay from `Claims`,
+  terminal rejections from `Attempts`.
 - Keep Apps Script mutations under `LockService.getScriptLock()`.
-- Never store event tokens, admin tokens, webhook URLs, or account hashes in Claims or Audit.
+- Never store event tokens, admin tokens, webhook URLs, or account hashes in Claims, Attempts,
+  or Audit.
+- Never call `UrlFetchApp` from the backend. Announcements belong to the client, which is the
+  only side that can screenshot the drop.
 - Canonicalize item IDs before matching.
 - Preserve the raw RuneLite loot-event paths and per-item dedupe; Dink's own loot thresholds
   must not control bingo detection.

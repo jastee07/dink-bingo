@@ -5,7 +5,7 @@ import net.runelite.client.ui.ColorScheme;
 import net.runelite.client.ui.FontManager;
 import net.runelite.client.ui.PluginPanel;
 import net.runelite.client.util.AsyncBufferedImage;
-import net.runelite.client.util.SwingUtil;
+import org.jetbrains.annotations.Nullable;
 
 import javax.inject.Inject;
 import javax.inject.Singleton;
@@ -17,13 +17,22 @@ import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.ScrollPaneConstants;
 import javax.swing.SwingUtilities;
+import javax.swing.plaf.basic.BasicHTML;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
-import java.util.HashSet;
-import java.util.Set;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.time.format.FormatStyle;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.StringJoiner;
 
 /**
@@ -34,11 +43,52 @@ public class BingoPanel extends PluginPanel {
 
     private static final Color CLAIMED_COLOR = new Color(0x7A, 0x7A, 0x7A);
     private static final Color OPEN_COLOR = Color.WHITE;
+    private static final Color STALE_COLOR = new Color(0xDB, 0x6E, 0x6E);
+    private static final Color LIVE_STATUS_COLOR = ColorScheme.LIGHT_GRAY_COLOR;
+
 
     private final ItemManager itemManager;
 
     private final JLabel headerLabel = new JLabel();
     private final JLabel statusLabel = new JLabel();
+    private final JLabel freshnessLabel = new JLabel();
+
+    /**
+     * How current the rows on screen are.
+     * <p>
+     * Owned by the panel rather than recomputed per render, so re-drawing for an unrelated
+     * reason -- switching board view, toggling hidden tiles -- cannot make a board look
+     * freshly fetched when nothing was fetched.
+     */
+    private volatile Freshness freshness = Freshness.UNKNOWN;
+
+    /** When the last lifecycle-current board actually arrived; null until one has. */
+    @Nullable
+    private volatile Instant lastSuccess;
+
+    /** Non-null only while the backend has explicitly refused a refresh. */
+    @Nullable
+    private volatile String staleReason;
+
+    /**
+     * Whether the tile rows are on screen at all. A loading or error screen has no rows, so
+     * there is nothing for a freshness line to describe.
+     */
+    private volatile boolean showingBoard;
+
+    /** Overridden in tests so the rendered time does not depend on the wall clock. */
+    private Clock clock = Clock.systemDefaultZone();
+
+    /**
+     * Built once. The label is re-rendered on every refresh, so formatting must not allocate a
+     * formatter each time, and the player's own locale and zone decide how the time reads.
+     */
+    private final DateTimeFormatter timeFormat = DateTimeFormatter
+        .ofLocalizedTime(FormatStyle.SHORT)
+        .withLocale(Locale.getDefault())
+        .withZone(ZoneId.systemDefault());
+
+    private enum Freshness { UNKNOWN, REFRESHING, UPDATED, FAILED, REJECTED }
     private final JPanel itemsPanel = new JPanel();
     private final JScrollPane itemsScrollPane = new JScrollPane(
         itemsPanel,
@@ -66,13 +116,18 @@ public class BingoPanel extends PluginPanel {
         headerLabel.setFont(FontManager.getRunescapeBoldFont());
         headerLabel.setForeground(Color.WHITE);
         statusLabel.setFont(FontManager.getRunescapeSmallFont());
-        statusLabel.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
+        statusLabel.setForeground(LIVE_STATUS_COLOR);
 
         JPanel titles = new JPanel();
         titles.setLayout(new BoxLayout(titles, BoxLayout.Y_AXIS));
         titles.setBackground(ColorScheme.DARK_GRAY_COLOR);
+        freshnessLabel.setFont(FontManager.getRunescapeSmallFont());
+        freshnessLabel.setForeground(ColorScheme.MEDIUM_GRAY_COLOR);
+        freshnessLabel.setVisible(false);
+
         titles.add(headerLabel);
         titles.add(statusLabel);
+        titles.add(freshnessLabel);
 
         refreshButton.setFocusPainted(false);
         refreshButton.addActionListener(e -> refreshHandler.run());
@@ -102,24 +157,122 @@ public class BingoPanel extends PluginPanel {
         BoardView boardView,
         boolean hideCompletedTiles
     ) {
+        showingBoard = configured && board.isConfigured();
+        SwingUtilities.invokeLater(() ->
+            renderOnEdt(board, configured, boardView, hideCompletedTiles));
+    }
+
+    /**
+     * A lifecycle-current board arrived. Safe to call from any thread.
+     * <p>
+     * Separate from {@link #render} on purpose: the board is also re-rendered when the player
+     * switches view or toggles hidden tiles, and stamping those as a refresh would tell them
+     * the board is current when nothing was fetched.
+     */
+    public void markRefreshSucceeded() {
+        lastSuccess = clock.instant();
+        staleReason = null;
+        freshness = Freshness.UPDATED;
+        SwingUtilities.invokeLater(this::updateFreshnessLabel);
+    }
+
+    /**
+     * A refresh is under way. Safe to call from any thread.
+     * <p>
+     * Deliberately touches only the freshness line. Blanking the rows here is what made a
+     * periodic refresh flicker the whole board, and it throws away something readable in
+     * exchange for nothing.
+     */
+    public void markRefreshing() {
+        freshness = Freshness.REFRESHING;
+        SwingUtilities.invokeLater(this::updateFreshnessLabel);
+    }
+
+    /**
+     * The round trip failed and the rows on screen are the last good board. Safe to call from
+     * any thread.
+     * <p>
+     * Distinct from a rejection: the board is probably still correct, so it keeps its last
+     * success time and claims keep being submitted.
+     */
+    public void markRefreshFailed() {
+        freshness = Freshness.FAILED;
+        SwingUtilities.invokeLater(this::updateFreshnessLabel);
+    }
+
+    /** Forget how fresh anything was, for logout, a token change, or shutdown. */
+    public void resetFreshness() {
+        lastSuccess = null;
+        staleReason = null;
+        freshness = Freshness.UNKNOWN;
+        SwingUtilities.invokeLater(this::updateFreshnessLabel);
+    }
+
+    /**
+     * Keep the last known board on screen, clearly labelled as no longer live. Safe to call
+     * from any thread.
+     * <p>
+     * Used when the backend answered and refused a refresh after an earlier one succeeded.
+     * The rows are still useful reference, but presenting them as current would hide the fact
+     * that the plugin has stopped claiming drops, which is exactly what a player needs to know
+     * when an organizer rotates the event token mid-event.
+     */
+    public void renderStale(
+        BingoBoard board,
+        boolean configured,
+        BoardView boardView,
+        boolean hideCompletedTiles,
+        @Nullable String backendError
+    ) {
+        staleReason = BingoErrors.describeBoardError(backendError);
+        freshness = Freshness.REJECTED;
+        showingBoard = configured && board.isConfigured();
         SwingUtilities.invokeLater(() ->
             renderOnEdt(board, configured, boardView, hideCompletedTiles));
     }
 
     /** Safe to call from any thread. */
     public void renderLoading() {
+        showingBoard = false;
         SwingUtilities.invokeLater(() -> renderMessage(
             "Loading board",
             "Fetching your team's tiles\u2026"
         ));
     }
 
-    /** Safe to call from any thread. */
+    /**
+     * The board never arrived. Safe to call from any thread.
+     * <p>
+     * Only used when the round trip itself failed, which is the one case the player's
+     * connection actually explains.
+     */
     public void renderLoadError() {
+        showingBoard = false;
         SwingUtilities.invokeLater(() -> renderMessage(
             "Couldn't load board",
             "Check your connection, then press Refresh"
         ));
+    }
+
+    /**
+     * The backend answered and refused the fetch. Safe to call from any thread.
+     * <p>
+     * {@code backendError} is the raw {@code error} value from the response.
+     */
+    public void renderLoadError(String backendError) {
+        String reason = describeBackendError(backendError);
+        showingBoard = false;
+        SwingUtilities.invokeLater(() -> renderMessage("Couldn't load board", reason));
+    }
+
+    /**
+     * Turns a backend {@code error} value into something an organizer can act on.
+     * <p>
+     * The wording lives in {@link BingoErrors} alongside the claim-failure phrasing for the
+     * same reason, so the two surfaces cannot drift apart.
+     */
+    static String describeBackendError(@Nullable String backendError) {
+        return BingoErrors.describeBoardError(backendError);
     }
 
     private void renderOnEdt(
@@ -128,25 +281,39 @@ public class BingoPanel extends PluginPanel {
         BoardView boardView,
         boolean hideCompletedTiles
     ) {
-        SwingUtil.fastRemoveAll(itemsPanel);
+        itemsPanel.removeAll();
 
         if (!configured) {
             headerLabel.setText("Not configured");
+            statusLabel.setForeground(LIVE_STATUS_COLOR);
             statusLabel.setText("Set a Backend URL in the config");
+            freshnessLabel.setVisible(false);
             refreshItemsPanel();
             return;
         }
 
         if (!board.isConfigured()) {
             headerLabel.setText("No team");
+            statusLabel.setForeground(LIVE_STATUS_COLOR);
             statusLabel.setText("Your RSN is not on the Teams tab");
+            freshnessLabel.setVisible(false);
             refreshItemsPanel();
             return;
         }
 
-        headerLabel.setText(board.getTeam());
-        statusLabel.setText(board.getRemainingCount() + " of " + board.getTiles().size() + " tiles left"
-            + (board.isEventOpen() ? "" : " (event closed)"));
+        headerLabel.setText(boardText(staleReason == null
+            ? board.getTeam() : board.getTeam() + " \u2014 not live"));
+        if (staleReason == null) {
+            statusLabel.setForeground(LIVE_STATUS_COLOR);
+            statusLabel.setText(board.getRemainingCount() + " of " + board.getTiles().size()
+                + " tiles left" + (board.isEventOpen() ? "" : " (event closed)"));
+        } else {
+            statusLabel.setForeground(STALE_COLOR);
+            // The reason is bounded and single-line, and never leads, so a backend-controlled
+            // string cannot be read as Swing markup or push the tile count off screen.
+            statusLabel.setText("Not claiming drops \u2014 " + staleReason);
+        }
+        updateFreshnessLabel();
 
         GridBagConstraints c = new GridBagConstraints();
         c.fill = GridBagConstraints.HORIZONTAL;
@@ -157,12 +324,25 @@ public class BingoPanel extends PluginPanel {
         if (boardView == BoardView.POSSIBLE_ITEMS) {
             for (BingoTile tile : board.getTiles()) {
                 if (tile.isClaimed()) {
+                    if (hideCompletedTiles) {
+                        continue;
+                    }
+                    for (BingoContribution credited : creditedContributions(tile)) {
+                        itemsPanel.add(buildCreditedItemRow(tile, credited), c);
+                        c.gridy++;
+                    }
                     continue;
                 }
-                Set<Integer> creditedIds = creditedIds(tile);
+                Map<Integer, BingoContribution> credited = creditedById(tile);
                 for (BingoItem option : tile.getOptions()) {
-                    if (!creditedIds.contains(option.getId())) {
+                    BingoContribution counted = credited.get(option.getId());
+                    if (counted == null) {
                         itemsPanel.add(buildItemRow(tile, option), c);
+                        c.gridy++;
+                    } else if (!hideCompletedTiles) {
+                        // Keeping the row in place, struck through, is what tells a player
+                        // their drop was credited; dropping it just reshuffles the list.
+                        itemsPanel.add(buildCreditedItemRow(tile, counted), c);
                         c.gridy++;
                     }
                 }
@@ -181,10 +361,70 @@ public class BingoPanel extends PluginPanel {
     }
 
     private void renderMessage(String header, String status) {
-        SwingUtil.fastRemoveAll(itemsPanel);
+        itemsPanel.removeAll();
         headerLabel.setText(header);
+        statusLabel.setForeground(LIVE_STATUS_COLOR);
         statusLabel.setText(status);
+        // There are no rows on screen, so there is nothing for a freshness line to describe.
+        freshnessLabel.setVisible(false);
         refreshItemsPanel();
+    }
+
+    /**
+     * Describe how current the rows are, in the player's own locale and time zone.
+     * <p>
+     * Always an absolute time rather than "just now". Nothing ticks this label, so a relative
+     * phrase would still read "just now" twenty minutes later, which is worse than no
+     * indicator at all during an event.
+     */
+    private void updateFreshnessLabel() {
+        String text = freshnessText();
+        freshnessLabel.setText(text);
+        freshnessLabel.setVisible(!text.isEmpty());
+    }
+
+    /**
+     * The freshness line exactly as a player reads it, derived from the panel's own state.
+     * <p>
+     * Deliberately not read back out of the label. Swing fields are owned by the EDT, so
+     * reading them from anywhere else sees whatever was published last, which made this
+     * untestable and would make any future caller subtly wrong.
+     */
+    String freshnessText() {
+        if (!showingBoard) {
+            return "";
+        }
+        String text;
+        switch (freshness) {
+            case REFRESHING:
+                text = "Refreshing\u2026";
+                break;
+            case UPDATED:
+                text = "Updated " + formatLastSuccess();
+                break;
+            case FAILED:
+                text = lastSuccess == null ? "Refresh failed"
+                    : "Last updated " + formatLastSuccess() + " \u2014 refresh failed";
+                break;
+            case REJECTED:
+                // The status line above already carries the reason and the warning, so this
+                // only has to say how old the rows are.
+                text = lastSuccess == null ? "" : "Last updated " + formatLastSuccess();
+                break;
+            default:
+                text = "";
+                break;
+        }
+        return text;
+    }
+
+    private String formatLastSuccess() {
+        return lastSuccess == null ? "never" : timeFormat.format(lastSuccess);
+    }
+
+    /** Test seam so a rendered time does not depend on the wall clock. */
+    void setClock(Clock clock) {
+        this.clock = clock;
     }
 
     private void refreshItemsPanel() {
@@ -199,11 +439,11 @@ public class BingoPanel extends PluginPanel {
 
         JLabel icon = new JLabel();
         icon.setPreferredSize(new Dimension(36, 32));
-        Set<Integer> creditedIds = creditedIds(tile);
+        Map<Integer, BingoContribution> creditedItems = creditedById(tile);
         BingoItem iconItem = tile.getClaimedItem();
         if (iconItem == null) {
             for (BingoItem option : tile.getOptions()) {
-                if (!creditedIds.contains(option.getId())) {
+                if (!creditedItems.containsKey(option.getId())) {
                     iconItem = option;
                     break;
                 }
@@ -222,10 +462,10 @@ public class BingoPanel extends PluginPanel {
             // Strikethrough via HTML is the only way to get it on a plain JLabel.
             name.setText("<html><s>" + escape(tile.getName()) + "</s></html>");
             name.setForeground(CLAIMED_COLOR);
-            name.setToolTipText("Claimed by " + tile.getClaimedBy() +
-                (winner == null ? "" : " with " + winner));
+            name.setToolTipText(boardText("Claimed by " + tile.getClaimedBy() +
+                (winner == null ? "" : " with " + winner)));
         } else {
-            name.setText(tile.getName());
+            name.setText(boardText(tile.getName()));
             name.setForeground(OPEN_COLOR);
             StringJoiner credited = new StringJoiner(", ");
             for (BingoContribution contribution : tile.getClaimedItems()) {
@@ -233,15 +473,15 @@ public class BingoPanel extends PluginPanel {
             }
             StringJoiner missing = new StringJoiner(", ");
             for (BingoItem option : tile.getOptions()) {
-                if (!creditedIds.contains(option.getId())) missing.add(option.getName());
+                if (!creditedItems.containsKey(option.getId())) missing.add(option.getName());
             }
-            name.setToolTipText((tile.getClaimedItems().isEmpty() ? "" :
-                "Credited: " + credited + ". ") + "Still eligible: " + missing);
+            name.setToolTipText(boardText((tile.getClaimedItems().isEmpty() ? "" :
+                "Credited: " + credited + ". ") + "Still eligible: " + missing));
         }
         row.add(name, BorderLayout.CENTER);
 
         if (tile.isClaimed() && tile.getClaimedBy() != null) {
-            JLabel by = new JLabel(tile.getClaimedBy());
+            JLabel by = new JLabel(boardText(tile.getClaimedBy()));
             by.setFont(FontManager.getRunescapeSmallFont());
             by.setForeground(ColorScheme.PROGRESS_COMPLETE_COLOR);
             row.add(by, BorderLayout.EAST);
@@ -265,29 +505,85 @@ public class BingoPanel extends PluginPanel {
         itemManager.getImage(option.getId()).addTo(icon);
         row.add(icon, BorderLayout.WEST);
 
-        JLabel name = new JLabel(option.getName());
+        JLabel name = new JLabel(boardText(option.getName()));
         name.setFont(FontManager.getRunescapeSmallFont());
         name.setForeground(OPEN_COLOR);
-        name.setToolTipText("Eligible for " + tile.getName());
+        name.setToolTipText(boardText("Eligible for " + tile.getName()));
         row.add(name, BorderLayout.CENTER);
 
         if (tile.getRequired() > 1 || tile.getProgress() > 0) {
             JLabel progress = new JLabel(tile.getProgress() + "/" + tile.getRequired());
             progress.setFont(FontManager.getRunescapeSmallFont());
             progress.setForeground(ColorScheme.PROGRESS_INPROGRESS_COLOR);
-            progress.setToolTipText(tile.getName());
+            progress.setToolTipText(boardText(tile.getName()));
             row.add(progress, BorderLayout.EAST);
         }
 
         return row;
     }
 
-    private static Set<Integer> creditedIds(BingoTile tile) {
-        Set<Integer> creditedIds = new HashSet<>();
-        for (BingoContribution contribution : tile.getClaimedItems()) {
-            creditedIds.add(contribution.getId());
+    /**
+     * The items credited to a completed tile. A backend that reports only the winning item
+     * still names one row, so the tile never disappears from the item view silently.
+     */
+    private static List<BingoContribution> creditedContributions(BingoTile tile) {
+        List<BingoContribution> credited = new ArrayList<>(tile.getClaimedItems());
+        BingoItem won = tile.getClaimedItem();
+        if (won != null && !creditedById(tile).containsKey(won.getId())) {
+            credited.add(new BingoContribution(
+                won.getId(), won.getName(), tile.getClaimedBy(), tile.getClaimedAt()));
         }
-        return creditedIds;
+        return credited;
+    }
+
+    private JPanel buildCreditedItemRow(BingoTile tile, BingoContribution credited) {
+        JPanel row = new JPanel(new BorderLayout(6, 0));
+        row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+        row.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
+
+        JLabel icon = new JLabel();
+        icon.setPreferredSize(new Dimension(36, 32));
+        itemManager.getImage(credited.getId()).addTo(icon);
+        row.add(icon, BorderLayout.WEST);
+
+        String claimedBy = credited.getClaimedBy() != null
+            ? credited.getClaimedBy() : tile.getClaimedBy();
+
+        JLabel name = new JLabel();
+        name.setFont(FontManager.getRunescapeSmallFont());
+        // Strikethrough via HTML is the only way to get it on a plain JLabel.
+        name.setText("<html><s>" + escape(credited.getName()) + "</s></html>");
+        name.setForeground(CLAIMED_COLOR);
+        name.setToolTipText(boardText((tile.isClaimed()
+            ? "Completed " + tile.getName()
+            : "Already counted toward " + tile.getName())
+            + (claimedBy == null ? "" : " by " + claimedBy)));
+        row.add(name, BorderLayout.CENTER);
+
+        if (claimedBy != null) {
+            JLabel by = new JLabel(boardText(claimedBy));
+            by.setFont(FontManager.getRunescapeSmallFont());
+            by.setForeground(ColorScheme.PROGRESS_COMPLETE_COLOR);
+            row.add(by, BorderLayout.EAST);
+        }
+
+        return row;
+    }
+
+    private static Map<Integer, BingoContribution> creditedById(BingoTile tile) {
+        Map<Integer, BingoContribution> credited = new LinkedHashMap<>();
+        for (BingoContribution contribution : tile.getClaimedItems()) {
+            credited.put(contribution.getId(), contribution);
+        }
+        return credited;
+    }
+
+    /** Displays organizer-provided labels as literal text, including a leading HTML tag. */
+    private static String boardText(@Nullable String text) {
+        if (text == null) {
+            return "";
+        }
+        return BasicHTML.isHTMLString(text) ? "<html>" + escape(text) + "</html>" : text;
     }
 
     private static String escape(String text) {

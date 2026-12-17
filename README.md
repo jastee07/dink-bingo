@@ -39,6 +39,12 @@ tab shows each team's completed count, earned points, remaining tiles, remaining
 tile-by-team progress matrix; it is a derived view and never decides whether a contribution
 succeeds.
 
+If you configure `event_start` / `event_end`, first set **File → Settings → Time zone** on the
+spreadsheet. Use real Sheet date/time cells (recommended), or `yyyy-MM-dd HH:mm` text. That
+spreadsheet timezone is authoritative for all players; their local timezones do not affect
+claim eligibility. Both boundaries are inclusive, and the backend rejects out-of-window claims
+before writing to `Claims`.
+
 Keep the editable Sheet organizer-only. Players receive the `/exec` URL and event token, not
 Sheet access. The admin token and optional backend Discord webhook stay in the organizer-owned
 `Config` tab.
@@ -62,6 +68,11 @@ Existing sheets must follow the
    Webhook Override*, or this plugin's own *Bingo Webhook Override*).
 3. In Bingo with Dink Notifications: paste the **Backend URL** and **Event Token**.
 
+The sidebar shows when the board last loaded, so a board that has quietly stopped refreshing
+does not look identical to a current one. `Updated 14:32` means it is live, `Refreshing…` that
+a fetch is running, and `Last updated 14:32 — refresh failed` that the rows are the last good
+board. An explicit refusal from the backend also stops claim detection and says so.
+
 That's it — the player's RSN is matched against the `Teams` tab, so nobody has to pick their
 own team in config. The sidebar keeps the team summary and Refresh button visible while long
 tile lists scroll underneath them.
@@ -74,7 +85,7 @@ tile lists scroll underneath them.
 | Event Token | *(blank)* | The `token` from the sheet's `Config` tab |
 | Refresh Interval | 5 min | How often the board is re-fetched so teammates' claims appear |
 | Board View | Named Tiles | Swap between logical tile names and every possible item still eligible for unfinished tiles |
-| Hide Completed Tiles | off | Hide tiles already completed by your team in the Named Tiles view |
+| Hide Completed Tiles | off | Hide completed tiles, and items your team has already credited, from either view |
 | Include Collection Log | on | Also claim from `New item added to your collection log` |
 | Include PK Loot | off | Whether items taken from other players can claim a tile |
 | Send Screenshot | on | Asks Dink to attach proof; Dink's own *Send Image* policy can still override |
@@ -176,12 +187,12 @@ alone does not authorize board access or claims. It stops drive-by posts but not
 participant. The mitigations are visibility and reversibility:
 
 - Board lookup sends the player's RSN and event token to the organizer's Apps Script.
-- Contributions additionally send item id/name, quantity, loot source, and a random claim id.
+- Contributions additionally send item id/name, loot source, and a random claim id.
 - No RuneLite account hash is collected.
 - `Audit` stores only allowlisted operational fields; tokens and webhook URLs are redacted.
 - `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
-- A backend `discord_webhook` remains in the organizer-owned Sheet and is never returned by
-  the API. A player's Dink webhook remains in their secret RuneLite configuration.
+- The backend holds no webhook and makes no outbound requests; a player's Dink webhook
+  remains in their own secret RuneLite configuration.
 
 For a friendly clan event this is the right trade-off. If you need more, move the backend off
 Apps Script and issue per-player tokens.
