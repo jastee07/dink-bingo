@@ -71,9 +71,9 @@ API is a coordinated cutover: do this between events or during a maintenance win
 the script and update every player to the threshold-capable plugin build.
 Use `refreshLeaderboard` for later formula-only updates.
 
-Keep the editable spreadsheet organizer-only. The `Config` tab contains the participant token,
-organizer-only admin token, and optional backend webhook. Hiding the tab is cosmetic and does
-not make those values safe from people who can view or edit the Sheet.
+Keep the editable spreadsheet organizer-only. Its `Config` tab contains the participant and
+admin tokens. Anyone with access to the Sheet may be able to see those values even if the tab
+is hidden. Configure Discord webhooks in the client through Dink or the **Bingo Webhook Override**.
 
 ### 2. Deploy
 
@@ -98,7 +98,7 @@ event's worth of confusion.
 ### 4. Hand out
 
 Send participants exactly two things: the **`/exec` URL** and the **`token`** from `Config`.
-Keep `admin_token`, the Sheet URL, and any backend webhook to yourself.
+Keep `admin_token` and the editable Sheet URL organizer-only.
 
 ### During the event
 
