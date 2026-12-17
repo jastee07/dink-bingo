@@ -5,6 +5,7 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 import dinkbingo.BingoResponses.ClaimRequest;
 import dinkbingo.BingoResponses.ClaimResponse;
+import net.runelite.client.config.ConfigItem;
 import okhttp3.OkHttpClient;
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -16,6 +17,7 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import java.io.IOException;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
@@ -43,6 +45,15 @@ class BingoClientTest {
     private BingoConfig config;
 
     private BingoClient client;
+
+    @Test
+    void theBackendUrlWarnsBeforePlayerDataIsSent() throws Exception {
+        ConfigItem item = BingoConfig.class.getMethod("backendUrl").getAnnotation(ConfigItem.class);
+        assertNotNull(item);
+        String warning = item.warning().toLowerCase(Locale.ROOT);
+        assertFalse(warning.isBlank(), "the backend URL needs a third-party server warning");
+        assertTrue(warning.contains("rsn"), warning);
+    }
 
     @BeforeEach
     void setUp() throws IOException {
