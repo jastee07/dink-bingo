@@ -45,9 +45,9 @@ spreadsheet timezone is authoritative for all players; their local timezones do 
 claim eligibility. Both boundaries are inclusive, and the backend rejects out-of-window claims
 before writing to `Claims`.
 
-Keep the editable Sheet organizer-only. Players receive the `/exec` URL and event token, not
-Sheet access. The admin token and optional backend Discord webhook stay in the organizer-owned
-`Config` tab.
+Keep the editable Sheet and the admin token in its `Config` tab organizer-only. Share the
+deployed `/exec` URL and event token with players. Configure webhooks in the client through
+Dink or the **Bingo Webhook Override**.
 
 To allow public read-only access to the board, use **File → Share → Publish to web** and
 select only the `Leaderboard` tab. Share the published URL, not the spreadsheet URL. Google
@@ -284,6 +284,46 @@ For a friendly clan event this is the right trade-off. If you need more, move th
 Apps Script and issue per-player tokens.
 
 See [SECURITY.md](SECURITY.md) for private vulnerability reporting and credential handling.
+
+## Plugin Hub review
+
+- **Game events.** [BingoPlugin](src/main/java/dinkbingo/BingoPlugin.java) handles RuneLite
+  loot and collection-log events that have already occurred. [BingoDetector](src/main/java/dinkbingo/BingoDetector.java)
+  canonicalizes item IDs, matches them against the board, and deduplicates claims.
+- **Board and claim requests.** **Backend URL** starts blank and carries a data-sharing
+  warning. **Event Token** is a secret setting. The usual destination is the organizer's
+  Apps Script `/exec` URL. The client accepts any configured HTTPS URL and allows plain HTTP
+  on `localhost`, `127.0.0.1`, and `::1` for local development. A board POST sends the
+  `board` action, RSN, and event token. A claim POST sends RSN, event token, canonical item
+  ID, item name, loot source, and a random claim ID that stays the same on retries.
+  [Settings and warning](src/main/java/dinkbingo/BingoConfig.java) ·
+  [HTTP client](src/main/java/dinkbingo/BingoClient.java) ·
+  [Request fields](src/main/java/dinkbingo/BingoResponses.java)
+- **Dink and Discord.** Accepted `progress` and `claimed` responses produce a RuneLite
+  `PluginMessage("dink", "notify", ...)` with item, tile, team, and progress details. The
+  **Send Screenshot** setting requests an image. Dink applies its own image policy and
+  sends the webhook. Bingo passes any valid HTTPS entries from its secret webhook
+  override. With no valid override, Dink uses its own webhook selection. **Test Dink**
+  requests a test notification through the same handoff without a board request or claim.
+  [Dink payload](src/main/java/dinkbingo/BingoAnnouncer.java) ·
+  [Payload tests](src/test/java/dinkbingo/BingoAnnouncerTest.java)
+
+### Preparing a Hub update
+
+1. Read the published commit from the [Hub manifest](https://github.com/runelite/plugin-hub/blob/master/plugins/bingo-with-dink-notifications).
+   In the Hub PR, link a source comparison from that commit to the exact proposed release
+   SHA. Summarize the user-visible change and any changes to game events, outbound data,
+   the Dink handoff, or build dependencies. Identify dev and test dependency changes by scope.
+   The plugin uses [standard Hub packaging](runelite-plugin.properties).
+2. Keep the candidate focused. If an HTTP fix can ship with its prerequisites and the
+   deployed Apps Script, leave unrelated UI changes for a later update. If the candidate
+   also changes Apps Script, list the tested plugin SHA and Apps Script version, plus the
+   deployment order. Check the installed plugin against the new script and the candidate
+   plugin against the current script if either mixed pairing can occur during rollout.
+3. Link CI for the candidate SHA and record manual results separately. For a Dink handoff
+   change, use a reversible tile and a test webhook to check the Sheet claim and its
+   Discord screenshot. Report any outstanding live checks. [RuneLite review guidance](https://github.com/runelite/runelite/wiki/Plugin-Hub-Review) ·
+   [Plugin Hub update instructions](https://github.com/runelite/plugin-hub#updating-a-plugin)
 
 ## License
 

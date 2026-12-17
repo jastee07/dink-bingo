@@ -12,6 +12,20 @@ Do not turn this into a Dink fork or post directly to Discord from the plugin. K
 sheet authoritative prevents duplicate claims; keeping screenshot delivery in Dink preserves
 the normal Dink configuration and capture behavior.
 
+## Start here
+
+| Symptom | Start with | First regression check |
+| --- | --- | --- |
+| Slow backend stalls other work | [BingoClient](src/main/java/dinkbingo/BingoClient.java) | `./gradlew test --tests 'dinkbingo.BingoClientTest.doesNotHoldTheSharedSchedulerThreadWhileARequestIsInFlight'` |
+| Stale board or response after logout | [BingoPlugin](src/main/java/dinkbingo/BingoPlugin.java) | `./gradlew test --tests 'dinkbingo.BingoPluginLifecycleTest'` |
+| Eligible drop never claims or is deduplicated incorrectly | [BingoDetector](src/main/java/dinkbingo/BingoDetector.java) | `./gradlew test --tests 'dinkbingo.BingoDetectorTest'` |
+| Missing or incorrect Dink announcement | [BingoAnnouncer](src/main/java/dinkbingo/BingoAnnouncer.java) | `./gradlew test --tests 'dinkbingo.BingoAnnouncerTest'` |
+| Wrong contribution, replay, or unclaim result in the Sheet | [Apps Script](backend/Code.gs) | `node backend/Code.test.js` |
+
+Use the focused check first, then run the commands under [Safe workflow](#safe-workflow)
+for changes that cross the Java, Apps Script, or Dink boundary. Record a logged-in test
+with a reversible test tile separately when the change affects the Dink handoff.
+
 ## Repository map
 
 - `src/main/java/dinkbingo/BingoPlugin.java`: RuneLite subscriptions and lifecycle wiring.
@@ -54,11 +68,12 @@ work that lands on the integration branch is still covered.
 
 ## Safe workflow
 
-There are two test suites and CI runs both, so run both from the repository root:
+Run the same commands as [CI](.github/workflows/ci.yml) from the repository root.
+CI uses Java 11 for the Gradle build.
 
 ```bash
-./gradlew test          # the Java plugin
-node backend/Code.test.js   # the Apps Script backend
+node backend/Code.test.js
+./gradlew clean test jar --no-daemon
 ```
 
 The backend suite needs no network and no deployment: it loads `backend/Code.gs` into a Node
