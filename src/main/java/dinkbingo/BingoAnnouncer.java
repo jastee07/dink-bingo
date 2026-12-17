@@ -5,12 +5,14 @@ import lombok.extern.slf4j.Slf4j;
 import net.runelite.client.eventbus.EventBus;
 import net.runelite.client.events.PluginMessage;
 import okhttp3.HttpUrl;
+import org.jetbrains.annotations.Nullable;
 
 import javax.inject.Inject;
 import javax.inject.Singleton;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -75,27 +77,11 @@ public class BingoAnnouncer {
         String itemName = claim.getItemName() != null ? claim.getItemName() : "an item";
         String tileName = claim.getTileName() != null ? claim.getTileName() : itemName;
         String team = claim.getTeam() != null ? claim.getTeam() : "their team";
-        String text = claim.isProgress() ? config.progressMessage() : config.notifyMessage();
-        String title = claim.isProgress() ? "Bingo tile progress" : "Bingo tile completed";
-        post(claim, source, itemName, tileName, team, text, title);
-    }
 
-    private void post(
-        ClaimResponse claim,
-        String source,
-        String itemName,
-        String tileName,
-        String team,
-        String text,
-        String title
-    ) {
-
-        Map<String, Object> data = new HashMap<>();
-        data.put("sourcePlugin", SOURCE_PLUGIN);
-        data.put("text", text);
-        data.put("title", title);
+        Map<String, Object> data = newPayload(
+            claim.isProgress() ? "Bingo tile progress" : "Bingo tile completed",
+            claim.isProgress() ? config.progressMessage() : config.notifyMessage());
         data.put("thumbnail", ITEM_ICON_URL + claim.getItemId() + ".png");
-        data.put("imageRequested", config.sendScreenshot());
 
         Map<String, Object> replacements = new HashMap<>();
         replacements.put("%ITEM%", linkReplacement(itemName, WIKI_SEARCH_URL + urlEncode(itemName)));
@@ -141,10 +127,8 @@ public class BingoAnnouncer {
         metadata.put("complete", claim.isComplete());
         data.put("metadata", metadata);
 
-        applyWebhookOverride(data);
-
         log.info("Announcing bingo {} for {}", claim.isProgress() ? "progress" : "completion", itemName);
-        eventBus.post(new PluginMessage(DINK_NAMESPACE, DINK_NOTIFY, data));
+        send(data);
     }
 
     /**
@@ -159,12 +143,7 @@ public class BingoAnnouncer {
      * the message appearing in Discord; callers must say so rather than report success.
      */
     public void announceTest() {
-        Map<String, Object> data = new HashMap<>();
-        data.put("sourcePlugin", SOURCE_PLUGIN);
-        data.put("text", TEST_TEXT);
-        data.put("title", TEST_TITLE);
-        // Mirrors a real claim so the capture path is what gets verified, not a second one.
-        data.put("imageRequested", config.sendScreenshot());
+        Map<String, Object> data = newPayload(TEST_TITLE, TEST_TEXT);
 
         List<Map<String, Object>> fields = new ArrayList<>(1);
         fields.add(field("Test", "Configuration test \u2014 no tile was claimed and no board "
@@ -175,9 +154,29 @@ public class BingoAnnouncer {
         metadata.put("test", true);
         data.put("metadata", metadata);
 
-        applyWebhookOverride(data);
-
         log.info("Sending Dink test notification");
+        send(data);
+    }
+
+    /**
+     * The part of the payload every notification shares.
+     * <p>
+     * A test deliberately goes through here too: the screenshot flag and the url selection are
+     * the settings most likely to be wrong, so a test that built its own payload would verify
+     * a path nothing else uses.
+     */
+    private Map<String, Object> newPayload(String title, String text) {
+        Map<String, Object> data = new HashMap<>();
+        data.put("sourcePlugin", SOURCE_PLUGIN);
+        data.put("title", title);
+        data.put("text", text);
+        data.put("imageRequested", config.sendScreenshot());
+        return data;
+    }
+
+    /** The one handoff to Dink, so url selection cannot be applied to one payload and not another. */
+    private void send(Map<String, Object> data) {
+        applyWebhookOverride(data);
         eventBus.post(new PluginMessage(DINK_NAMESPACE, DINK_NOTIFY, data));
     }
 
@@ -186,12 +185,30 @@ public class BingoAnnouncer {
      * primary url in charge otherwise.
      * <p>
      * Dink rejects the whole request unless every element is an okhttp3.HttpUrl, and a
-     * non-HTTPS webhook is dropped rather than sent in the clear.
+     * non-HTTPS webhook is dropped rather than sent in the clear. The configured value is
+     * a secret, so it is never written to the log.
      */
     private void applyWebhookOverride(Map<String, Object> data) {
-        String webhook = config.bingoWebhook().trim();
+        List<HttpUrl> urls = webhookUrls(config.bingoWebhook());
+        if (!urls.isEmpty()) {
+            data.put("urls", urls);
+        }
+    }
+
+    /**
+     * HTTPS urls from the Bingo Webhook Override, in the order they were written.
+     * <p>
+     * Blank, unparseable, and non-HTTPS lines are dropped. An empty result means Dink keeps
+     * its own webhook, either because nothing was configured or because none of what was
+     * configured can be sent. Callers tell those two apart: only the second is a surprise.
+     */
+    static List<HttpUrl> webhookUrls(@Nullable String configured) {
+        if (configured == null) {
+            return Collections.emptyList();
+        }
+        String webhook = configured.trim();
         if (webhook.isEmpty()) {
-            return;
+            return Collections.emptyList();
         }
         List<HttpUrl> urls = new ArrayList<>();
         for (String candidate : webhook.split("\n")) {
@@ -200,9 +217,20 @@ public class BingoAnnouncer {
                 urls.add(url);
             }
         }
-        if (!urls.isEmpty()) {
-            data.put("urls", urls);
-        }
+        return urls;
+    }
+
+    /**
+     * Whether the player typed an override that will not be sent.
+     * <p>
+     * An empty field is not this: it leaves the channel to Dink on purpose. A non-empty
+     * field that yields no HTTPS url is, because the player believes bingo is going to the
+     * channel they typed.
+     */
+    static boolean webhookOverrideIgnored(@Nullable String configured) {
+        return configured != null
+            && !configured.trim().isEmpty()
+            && webhookUrls(configured).isEmpty();
     }
 
     // ------------------------------------------------------------------
