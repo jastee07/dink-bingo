@@ -46,8 +46,8 @@ claim eligibility. Both boundaries are inclusive, and the backend rejects out-of
 before writing to `Claims`.
 
 Keep the editable Sheet organizer-only. Players receive the `/exec` URL and event token, not
-Sheet access. The admin token and optional backend Discord webhook stay in the organizer-owned
-`Config` tab.
+Sheet access. The admin token stays in the organizer-owned `Config` tab.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 To allow public read-only access to the board, use **File → Share → Publish to web** and
 select only the `Leaderboard` tab. Share the published URL, not the spreadsheet URL. Google
@@ -277,8 +277,8 @@ participant. The mitigations are visibility and reversibility:
 - Request strings are stored as text. A loot source, claim id, item name, or RSN starting
   with `=`, `+`, `-`, or `@` cannot run as a formula in the organizer's spreadsheet.
 - `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
-- The backend holds no webhook and makes no outbound requests; a player's Dink webhook
-  remains in their own secret RuneLite configuration.
+- The backend makes no outbound requests.
+  [Webhook storage](SECURITY.md#credential-boundaries).
 
 For a friendly clan event this is the right trade-off. If you need more, move the backend off
 Apps Script and issue per-player tokens.

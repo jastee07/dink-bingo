@@ -285,8 +285,8 @@ board lookup or claim. The mitigations are visibility and reversibility:
 - Request strings are stored as text. A `source`, `claimId`, `itemName`, or `rsn` that starts
   with `=`, `+`, `-`, or `@` cannot run as a formula in this spreadsheet.
 - `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
-- The backend holds no webhook and makes no outbound requests. Discord delivery belongs
-  entirely to each player's own Dink configuration.
+- The backend makes no outbound requests.
+  [Webhook storage](../SECURITY.md#credential-boundaries).
 
 ### Unauthenticated traffic
 

@@ -71,9 +71,10 @@ API is a coordinated cutover: do this between events or during a maintenance win
 the script and update every player to the threshold-capable plugin build.
 Use `refreshLeaderboard` for later formula-only updates.
 
-Keep the editable spreadsheet organizer-only. The `Config` tab contains the participant token,
-organizer-only admin token, and optional backend webhook. Hiding the tab is cosmetic and does
+Keep the editable spreadsheet organizer-only. The `Config` tab contains the participant token
+and the organizer-only admin token. Hiding the tab is cosmetic and does
 not make those values safe from people who can view or edit the Sheet.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 ### 2. Deploy
 
@@ -98,7 +99,8 @@ event's worth of confusion.
 ### 4. Hand out
 
 Send participants exactly two things: the **`/exec` URL** and the **`token`** from `Config`.
-Keep `admin_token`, the Sheet URL, and any backend webhook to yourself.
+Keep `admin_token` and the editable Sheet URL to yourself.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 ### During the event
 
