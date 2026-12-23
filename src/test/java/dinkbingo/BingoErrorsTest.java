@@ -54,6 +54,15 @@ class BingoErrorsTest {
         assertFalse(board.contains("Apps Script"), board);
     }
 
+    /** Only a busy backend counts as busy; a refusal must not be mistaken for one. */
+    @Test
+    void onlyLockTimeoutIsBusy() {
+        assertTrue(BingoErrors.isBusy("lock_timeout"));
+        assertTrue(BingoErrors.isBusy(" lock_timeout "));
+        assertFalse(BingoErrors.isBusy("bad_token"));
+        assertFalse(BingoErrors.isBusy(null));
+    }
+
     /**
      * {@code bad_json}, {@code post_required}, and {@code unknown_action} are a deployment
      * that does not speak this client's protocol. {@code bad_request} is a claim this

@@ -303,6 +303,25 @@ class BingoPluginLifecycleTest {
         verify(panel, never()).renderLoadError();
     }
 
+    /**
+     * A busy backend is temporary, not a refusal of this client. Suspending detection for it
+     * would silently skip drops until the next successful refresh.
+     */
+    @Test
+    void aBusyBackendAfterASuccessfulLoadKeepsClaiming() throws Exception {
+        BingoBoard board = board("Current Team");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board)),
+            CompletableFuture.completedFuture(BoardResult.rejected("lock_timeout")));
+
+        plugin.startUp();
+        plugin.refreshBoard();
+
+        verify(detector, never()).setDetectionEnabled(false);
+        verify(panel, never()).renderStale(any(), anyBoolean(), any(), anyBoolean(), anyString());
+        verify(panel).markRefreshFailed();
+    }
+
     /** Recovery is ordinary: the next good board replaces the warning and resumes claiming. */
     @Test
     void aSuccessfulRefreshAfterARejectionRestoresTheBoard() throws Exception {

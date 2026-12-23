@@ -82,7 +82,8 @@ Existing sheets must follow the
 The sidebar shows when the board last loaded, so a board that has quietly stopped refreshing
 does not look identical to a current one. `Updated 14:32` means it is live, `Refreshing…` that
 a fetch is running, and `Last updated 14:32 — refresh failed` that the rows are the last good
-board. An explicit refusal from the backend also stops claim detection and says so.
+board. An explicit refusal from the backend also stops claim detection and says so. A busy
+backend (`lock_timeout`) is temporary, so it keeps the board and keeps claiming.
 
 That's it — the player's RSN is matched against the `Teams` tab, so nobody has to pick their
 own team in config. The sidebar keeps the team summary and Refresh button visible while long
