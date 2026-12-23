@@ -141,6 +141,11 @@ final class BingoErrors {
         return reason != null && reason.unsupportedRequest;
     }
 
+    /** Whether a backend reason means the backend was briefly busy and will likely recover. */
+    static boolean isBusy(@Nullable String backendError) {
+        return lookup(normalize(backendError)) == Reason.LOCK_TIMEOUT;
+    }
+
     /** Whether a backend reason means the event token itself was refused. */
     static boolean isBadToken(@Nullable String backendError) {
         return lookup(normalize(backendError)) == Reason.BAD_TOKEN;

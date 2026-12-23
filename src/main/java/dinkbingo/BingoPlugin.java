@@ -333,7 +333,8 @@ public class BingoPlugin extends Plugin {
                 fetchState = backendError != null
                     ? SystemStatus.Fetch.REJECTED : SystemStatus.Fetch.UNREACHABLE;
                 lastBackendError = backendError;
-                if (backendError != null) {
+                boolean busy = BingoErrors.isBusy(backendError);
+                if (backendError != null && !busy) {
                     // An explicit refusal -- a rotated token, a redeployed script, a broken
                     // sheet -- means the backend will not honour this client as it stands.
                     // Keeping the old board on screen and still submitting drops against it
@@ -348,10 +349,14 @@ public class BingoPlugin extends Plugin {
                         panel.renderLoadError(backendError);
                     }
                 } else if (boardLoaded) {
+                    // A busy backend (lock_timeout) is temporary, like a failed round trip,
+                    // so it gets the same treatment: keep claiming.
                     // The rows stay exactly as they are -- the board is probably still correct
                     // and the next drop may well get through -- but they are no longer
                     // confirmed current, and saying so is the whole point.
                     panel.markRefreshFailed();
+                } else if (busy) {
+                    panel.renderLoadError(backendError);
                 } else {
                     panel.renderLoadError();
                 }

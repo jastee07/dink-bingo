@@ -180,7 +180,7 @@ one link in that chain.
 | Team | Resolved from the `Teams` tab | Your name is missing from it, or spelled differently |
 | Event | Open | Closed, so no drop will be claimed |
 | Board | Loaded and live | On screen but no longer refreshing |
-| Claim detection | Drops are being submitted | Suspended after the backend refused a refresh |
+| Claim detection | Drops are being submitted | Suspended after the backend refused a refresh (a busy backend does not suspend it) |
 | Dink | Installed and switched on | Missing or off — tiles still count, but nothing is announced |
 | Webhook override | Not set, or a valid HTTPS webhook | Set, but nothing in it is HTTPS, so Dink's own channel is used |
 | Loot Tracker | Installed and switched on | Off, so chest and casket drops are not seen at all |
