@@ -113,6 +113,12 @@ Keep `admin_token` and the editable Sheet URL to yourself.
 - `Audit` logs claim and unclaim attempts including rejects, using an allowlist that excludes
   event tokens, admin tokens, and webhook URLs. This is where you look when someone says
   "it didn't count".
+- **A `Claims` row without a matching Dink screenshot is not proof of a drop.** Anyone with the
+  event token can send a claim for any rostered RSN, and the backend cannot check that the loot
+  happened. If prizes or rankings matter, match each row to its Discord post and ask the player
+  about any row that has none. A post can also be missing for innocent reasons, such as a
+  misconfigured Dink or a client that closed too early. See
+  [what a claim proves](README.md#what-a-claim-proves).
 - To remove one credited item and reduce progress:
   ```bash
   curl -sL -X POST "$URL" -H 'Content-Type: application/json' \
@@ -319,3 +325,7 @@ Before the event, optionally enable **Show Verification Overlay** in Bingo with 
 organizer-provided **Bingo Verification Code**. The overlay stays visible until disabled and
 shows the player's current local date, time, time zone, and event code. Update the code for
 each bingo; a blank code is visibly labeled `Not configured`.
+
+The code is a coordination aid and is not tamper-proof. Each player types it into their own
+settings, and the time comes from their own computer. A code supplied by the backend is tracked in
+[#50](https://github.com/jastee07/dink-bingo/issues/50).
