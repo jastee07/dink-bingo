@@ -12,13 +12,32 @@ Do not turn this into a Dink fork or post directly to Discord from the plugin. K
 sheet authoritative prevents duplicate claims; keeping screenshot delivery in Dink preserves
 the normal Dink configuration and capture behavior.
 
+## Start here
+
+| Symptom | Start with | First regression check |
+| --- | --- | --- |
+| Slow backend stalls other work | [BingoClient](src/main/java/dinkbingo/BingoClient.java) | `./gradlew test --tests 'dinkbingo.BingoClientTest.doesNotHoldTheSharedSchedulerThreadWhileARequestIsInFlight'` |
+| Stale board or response after logout | [BingoPlugin](src/main/java/dinkbingo/BingoPlugin.java) | `./gradlew test --tests 'dinkbingo.BingoPluginLifecycleTest'` |
+| Eligible drop never claims or is deduplicated incorrectly | [BingoDetector](src/main/java/dinkbingo/BingoDetector.java) | `./gradlew test --tests 'dinkbingo.BingoDetectorTest'` |
+| Missing or incorrect Dink announcement | [BingoAnnouncer](src/main/java/dinkbingo/BingoAnnouncer.java) | `./gradlew test --tests 'dinkbingo.BingoAnnouncerTest'` |
+| Wrong contribution, replay, or unclaim result in the Sheet | [Apps Script](backend/Code.gs) | `node backend/Code.test.js` |
+
+Use the focused check first, then run the commands under [Safe workflow](#safe-workflow)
+for changes that cross the Java, Apps Script, or Dink boundary. Record a logged-in test
+with a reversible test tile separately when the change affects the Dink handoff.
+
 ## Repository map
 
 - `src/main/java/dinkbingo/BingoPlugin.java`: RuneLite subscriptions and lifecycle wiring.
 - `BingoDetector.java`: canonicalization, board matching, and in-flight/resolved dedupe.
 - `BingoClient.java`: Apps Script board/claim HTTP client and retry behavior.
 - `BingoAnnouncer.java`: Dink external-plugin payload; this is the screenshot/Discord boundary.
-- `BingoPanel.java`: sidebar board, refresh control, and the local search/filter/sort strip.
+- `BingoPanel.java`: sidebar board, refresh control, the local search/filter/sort strip, and
+  the readiness report view.
+- `SystemCheck.java`, `SystemStatus.java`, `BackendUrlState.java`: the pre-event readiness
+  report. `SystemStatus` is an immutable snapshot of what the plugin already knows and
+  `SystemCheck` turns it into rows; both are pure and free of Swing. Read-only by
+  construction: `SystemStatus` carries no URL or token, so no row can put either on screen.
 - `BoardFilter.java`, `BoardProgressFilter.java`, `BoardSort.java`: how the sidebar narrows and
   orders the rows. A view over the immutable board only; nothing here may affect claim
   eligibility or backend state.
@@ -27,7 +46,8 @@ the normal Dink configuration and capture behavior.
   shared by the sidebar and the claim chat line so the two cannot drift.
 - `BingoResponses.java`, `BingoBoard.java`, `BingoItem.java`, `BoardResult.java`: wire and view models.
 - `src/test/java/dinkbingo/`: focused JUnit/Mockito tests plus the side-loaded client main.
-- `backend/Code.gs`: Apps Script backend and spreadsheet schema.
+- `backend/Code.gs`: Apps Script backend and spreadsheet schema, plus the organizer's editor-only
+  functions: `setupSheet`, `validateEvent`, `startNewEvent`, and the upgrade helpers.
 - `backend/README.md`: organizer deployment and destructive claim smoke tests.
 - `SETUP.md`: event/player runbook and coverage limits.
 - `run-dev.sh`: builds and launches a side-loaded RuneLite client.
@@ -49,11 +69,18 @@ work that lands on the integration branch is still covered.
 
 ## Safe workflow
 
-Run from the repository root:
+Run the same commands as [CI](.github/workflows/ci.yml) from the repository root.
+CI uses Java 11 for the Gradle build.
 
 ```bash
-./gradlew test
+node backend/Code.test.js
+./gradlew clean test jar --no-daemon
 ```
+
+The backend suite needs no network and no deployment: it loads `backend/Code.gs` into a Node
+`vm` context with the Apps Script services stubbed out. Nothing in it touches a real
+spreadsheet. A change to `Code.gs` is not verified by `./gradlew test`, which does not read
+that file at all.
 
 The Gradle wrapper stays on 8.x. Gradle 9 requires a JVM of 17 or later to run, and the
 Plugin Hub builds this plugin on Java 11, so a 9.x wrapper cannot build here no matter what
@@ -90,6 +117,12 @@ over the same url selection and screenshot flag as a real announcement. It is th
 non-destructive way to verify the Dink handoff: it must never call the backend, never carry an
 item, tile or team, and never report delivery, because Dink acknowledges nothing.
 
+The sidebar's **System check** button reports the setup and changes nothing. It must stay a
+read: the only request it may make is the ordinary board fetch, it must never claim a tile or
+write a `Claims` or `Audit` row, and it must never display the backend URL or the event token.
+A check that could not run reports `NOT_CHECKED`; reporting it as `READY` recreates the false
+confidence the view exists to remove.
+
 Use a reversible test tile and team when manually verifying screenshot/webhook integration.
 Before making the test claim:
 
@@ -118,6 +151,12 @@ authorization and a reversible test tile/team.
   or Audit.
 - Never call `UrlFetchApp` from the backend. Announcements belong to the client, which is the
   only side that can screenshot the drop.
+- Never make an organizer function reachable from `doGet` or `doPost`. `validateEvent` writes only
+  to its own `Validation` tab and never reports a Config value.
+- `startNewEvent` clears nothing until every archive copy has been compared with its original, and
+  holds the script lock for longer than `LOCK_TIMEOUT_MS` after replacing the tokens. Claims check
+  the token before they wait for the lock, so a shorter hold lets an old drop into the new event.
+- When a request-path validation rule changes, update the matching `inspect*` function in `Code.gs`.
 - Canonicalize item IDs before matching.
 - Preserve the raw RuneLite loot-event paths and per-item dedupe; Dink's own loot thresholds
   must not control bingo detection.
@@ -126,7 +165,13 @@ authorization and a reversible test tile/team.
 
 ## Verification expectations
 
-For ordinary Java changes, run `./gradlew test`. For integration changes, also side-load the
-client and claim a reversible test tile with a test webhook. A successful unit test proves
-the payload is posted to RuneLite's event bus; only the manual claim proves Dink accepted it,
-captured an image, and Discord received the multipart webhook.
+For ordinary Java changes, run `./gradlew test`. For anything in `backend/`, run
+`node backend/Code.test.js`; the two suites share no code and neither covers the other. For
+integration changes, also side-load the client and claim a reversible test tile with a test
+webhook. A successful unit test proves the payload is posted to RuneLite's event bus; only
+the manual claim proves Dink accepted it, captured an image, and Discord received the
+multipart webhook.
+
+The backend's leaderboard assertions run `setupLeaderboard` against a recording sheet and
+read the formulas back, so they hold however a formula is assembled. Assert on what an
+organizer would get, not on the source text of `Code.gs`.

@@ -4,8 +4,6 @@ import net.runelite.client.game.ItemManager;
 import net.runelite.client.ui.ColorScheme;
 import net.runelite.client.ui.FontManager;
 import net.runelite.client.ui.PluginPanel;
-import net.runelite.client.util.AsyncBufferedImage;
-import net.runelite.client.util.SwingUtil;
 import org.jetbrains.annotations.Nullable;
 
 import javax.inject.Inject;
@@ -26,6 +24,7 @@ import javax.swing.SwingUtilities;
 import javax.swing.Timer;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
+import javax.swing.plaf.basic.BasicHTML;
 import java.awt.BorderLayout;
 import java.awt.Color;
 import java.awt.Dimension;
@@ -43,6 +42,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.IntConsumer;
 
 /**
  * Side panel showing the team's board: which tiles are still open, and who took the rest.
@@ -82,8 +83,12 @@ public class BingoPanel extends PluginPanel {
     /**
      * Whether the tile rows are on screen at all. A loading or error screen has no rows, so
      * there is nothing for a freshness line to describe.
+     * <p>
+     * Touched only on the event dispatch thread, in the same method that puts the rows up or
+     * replaces them with a message. A filter change reads it there too, so the two cannot
+     * disagree about whether there is a board to redraw.
      */
-    private volatile boolean showingBoard;
+    private boolean showingBoard;
 
     /** Overridden in tests so the rendered time does not depend on the wall clock. */
     private Clock clock = Clock.systemDefaultZone();
@@ -107,6 +112,42 @@ public class BingoPanel extends PluginPanel {
     private final JButton refreshButton = new JButton("Refresh");
     private final JButton testButton = new JButton("Test Dink");
     private final JLabel testStatusLabel = new JLabel();
+
+    /**
+     * The readiness report, and the button that swaps it in for the board.
+     * <p>
+     * A second view rather than a section of the first one: it answers a different question
+     * ("is my setup going to work?" rather than "what is left to hunt?"), it is read once
+     * before an event rather than glanced at during one, and its rows are long enough that
+     * folding them into the board would push the tiles off a narrow sidebar.
+     */
+    private final JPanel checkPanel = new JPanel();
+    private final JScrollPane checkScrollPane = new JScrollPane(
+        checkPanel,
+        ScrollPaneConstants.VERTICAL_SCROLLBAR_AS_NEEDED,
+        ScrollPaneConstants.HORIZONTAL_SCROLLBAR_NEVER
+    );
+    private final JButton systemCheckButton = new JButton();
+    private final JButton runChecksButton = new JButton("Run checks again");
+
+    /** Whether the report has replaced the board in the centre of the panel. EDT-owned. */
+    private boolean showingCheck;
+
+    /** The last report evaluated, so opening the view is instant. EDT-owned. */
+    @Nullable
+    private SystemCheck lastCheck;
+
+    private Runnable systemCheckHandler = () -> {
+    };
+
+    /** The button's untinted colour, captured before severity is allowed to change it. */
+    private final Color defaultButtonColor;
+
+    /**
+     * Whether the board itself wants the filter strip. The report has no rows to filter, so
+     * the strip is hidden while it is up without forgetting what the board asked for.
+     */
+    private boolean filterBarWanted;
 
     /**
      * Local view controls. They narrow and reorder what is on screen and nothing else: a tile
@@ -156,6 +197,20 @@ public class BingoPanel extends PluginPanel {
     @Nullable
     private Instant lastTestAt;
 
+    /**
+     * Completed render counts, read by tests to wait for the rows they asked for. See
+     * {@link #renderCount()}.
+     */
+    private volatile int renderCount;
+
+    /** The newest board/message screen anyone has asked for; stale renders skip themselves. */
+    private final AtomicInteger renderGeneration = new AtomicInteger();
+
+    /** The newest system-check render or reset anyone has asked for; stale ones skip themselves. */
+    private final AtomicInteger checkRenderGeneration = new AtomicInteger();
+
+    private volatile int checkRenderCount;
+
     @Inject
     BingoPanel(ItemManager itemManager) {
         super(false);
@@ -202,10 +257,37 @@ public class BingoPanel extends PluginPanel {
         header.add(refreshButton, BorderLayout.EAST);
         header.add(buildFilterBar(), BorderLayout.SOUTH);
 
+        systemCheckButton.setFocusPainted(false);
+        systemCheckButton.setFont(FontManager.getRunescapeSmallFont());
+        // Captured before anything tints it, so going back to ready restores the real default
+        // rather than a guess at what the look and feel uses.
+        defaultButtonColor = systemCheckButton.getForeground();
+        systemCheckButton.setToolTipText("Check the whole setup \u2014 backend, token, team, "
+            + "event, Dink \u2014 without claiming anything.");
+        systemCheckButton.addActionListener(e -> setSystemCheckVisible(!showingCheck));
+        updateSystemCheckButton();
+
+        runChecksButton.setFocusPainted(false);
+        runChecksButton.setFont(FontManager.getRunescapeSmallFont());
+        runChecksButton.addActionListener(e -> systemCheckHandler.run());
+
+        checkPanel.setLayout(new GridBagLayout());
+        checkPanel.setBackground(ColorScheme.DARK_GRAY_COLOR);
+        checkScrollPane.setBorder(BorderFactory.createEmptyBorder());
+        checkScrollPane.getViewport().setBackground(ColorScheme.DARK_GRAY_COLOR);
+        checkScrollPane.getVerticalScrollBar().setUnitIncrement(16);
+        // The view can be opened before the plugin has published anything, and an empty panel
+        // is indistinguishable from a report that found nothing to say.
+        populateCheckRows(null);
+
         JPanel footer = new JPanel(new BorderLayout(0, 4));
         footer.setBackground(ColorScheme.DARK_GRAY_COLOR);
         footer.setBorder(BorderFactory.createEmptyBorder(8, 0, 0, 0));
-        footer.add(testButton, BorderLayout.NORTH);
+        JPanel buttons = new JPanel(new BorderLayout(0, 4));
+        buttons.setBackground(ColorScheme.DARK_GRAY_COLOR);
+        buttons.add(systemCheckButton, BorderLayout.NORTH);
+        buttons.add(testButton, BorderLayout.CENTER);
+        footer.add(buttons, BorderLayout.NORTH);
         footer.add(testStatusLabel, BorderLayout.CENTER);
 
         itemsPanel.setLayout(new GridBagLayout());
@@ -226,6 +308,10 @@ public class BingoPanel extends PluginPanel {
 
     public void setTestHandler(Runnable handler) {
         this.testHandler = handler;
+    }
+
+    public void setSystemCheckHandler(Runnable handler) {
+        this.systemCheckHandler = handler;
     }
 
     /**
@@ -357,7 +443,8 @@ public class BingoPanel extends PluginPanel {
         updateFiltersToggle();
         clearFiltersButton.setEnabled(currentFilter().isActive());
         if (showingBoard) {
-            renderOnEdt(lastBoard, lastConfigured, lastBoardView, lastHideCompletedTiles);
+            renderOnEdt(renderGeneration.incrementAndGet(), lastBoard, lastConfigured,
+                lastBoardView, lastHideCompletedTiles);
         }
     }
 
@@ -438,12 +525,7 @@ public class BingoPanel extends PluginPanel {
         }
         lastTestAt = now;
         testButton.setEnabled(false);
-        // The width hint is what makes a long HTML label wrap instead of clipping in the
-        // fixed-width sidebar.
-        testStatusLabel.setText("<html><body style='width:100%'>Sent to Dink at "
-            + escape(timeFormat.format(now))
-            + ". Dink does not confirm delivery \u2014 check Discord.</body></html>");
-        testStatusLabel.setVisible(true);
+        showTestStatus(false);
 
         Timer reEnable = new Timer((int) TEST_COOLDOWN.toMillis(),
             e -> testButton.setEnabled(true));
@@ -459,6 +541,264 @@ public class BingoPanel extends PluginPanel {
         return testStatusLabel.isVisible() ? testStatusLabel.getText() : "";
     }
 
+    /**
+     * The configured override will not be sent, so the status line has to say so.
+     * <p>
+     * Called on the event dispatch thread from the test handler, which {@link #sendTest}
+     * runs before it returns. The label is owned by that thread. An empty override is not
+     * this case: that leaves the channel to Dink on purpose, and the line stays as it was.
+     */
+    public void noteTestOverrideUnused() {
+        if (lastTestAt == null) {
+            return;
+        }
+        showTestStatus(true);
+    }
+
+    /**
+     * The width hint is what makes a long HTML label wrap instead of clipping in the
+     * fixed-width sidebar.
+     */
+    private void showTestStatus(boolean overrideUnused) {
+        String unused = overrideUnused
+            ? " The Bingo Webhook Override was not used."
+            : "";
+        testStatusLabel.setText("<html><body style='width:100%'>Sent to Dink at "
+            + escape(timeFormat.format(lastTestAt))
+            + ". Dink does not confirm delivery \u2014 check Discord."
+            + unused
+            + "</body></html>");
+        testStatusLabel.setVisible(true);
+    }
+
+    /**
+     * Forget the last Dink test, for shutdown. Safe to call from any thread.
+     * <p>
+     * The panel outlives a plugin restart, so a line still reading "Sent to Dink at 3:42"
+     * would be describing a run that has ended -- the same reason the freshness line and the
+     * readiness report are cleared. The cooldown goes with it: it exists so a mistaken double
+     * press cannot put two messages in an organizer's channel, and restarting the plugin is
+     * not a mistaken double press. Leaving it would start the new run with a dead button and
+     * nothing on screen to explain it.
+     */
+    public void resetTestStatus() {
+        SwingUtilities.invokeLater(() -> {
+            lastTestAt = null;
+            testStatusLabel.setText("");
+            testStatusLabel.setVisible(false);
+            testButton.setEnabled(true);
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // system check
+    // ------------------------------------------------------------------
+
+    /**
+     * A freshly evaluated readiness report. Safe to call from any thread.
+     * <p>
+     * Published whenever the plugin learns something new, not only while the report is on
+     * screen, so the button that opens it can carry the headline. A player who has not thought
+     * to look is exactly the one who needs to be told that nothing is being claimed.
+     */
+    public void renderSystemCheck(SystemStatus status) {
+        SystemCheck check = SystemCheck.evaluate(status);
+        scheduleCheck(generation -> applySystemCheck(generation, check));
+    }
+
+    private void scheduleCheck(IntConsumer screen) {
+        int generation = checkRenderGeneration.incrementAndGet();
+        SwingUtilities.invokeLater(() -> {
+            if (generation == checkRenderGeneration.get()) {
+                screen.accept(generation);
+            }
+        });
+    }
+
+    private void applySystemCheck(int generation, SystemCheck check) {
+        if (generation != checkRenderGeneration.get()) {
+            return;
+        }
+        clearRows(checkPanel);
+        if (generation != checkRenderGeneration.get()) {
+            return;
+        }
+        lastCheck = check;
+        updateSystemCheckButton();
+        populateCheckRows(check);
+    }
+
+    /**
+     * Swap the report in for the board, or back.
+     * <p>
+     * Opening it asks for a fresh evaluation, which reuses the ordinary board refresh: it is
+     * coalesced with any fetch already in flight, and it is a read, so pressing this can never
+     * change a tile.
+     */
+    void setSystemCheckVisible(boolean visible) {
+        boolean swapping = visible != showingCheck;
+        if (swapping) {
+            showingCheck = visible;
+            remove(visible ? itemsScrollPane : checkScrollPane);
+            add(visible ? checkScrollPane : itemsScrollPane, BorderLayout.CENTER);
+            updateFilterBarVisibility();
+            updateSystemCheckButton();
+        }
+        // Asked for on the way in and on a second press while it is already up, so the rows
+        // are never a stale report the player has to know to refresh. Closing asks for nothing.
+        if (visible) {
+            systemCheckHandler.run();
+        }
+        if (swapping) {
+            revalidate();
+            repaint();
+        }
+    }
+
+    private void setFilterBarWanted(boolean wanted) {
+        filterBarWanted = wanted;
+        updateFilterBarVisibility();
+    }
+
+    /** The strip filters tile rows, and there are none on screen while the report is up. */
+    private void updateFilterBarVisibility() {
+        filterBar.setVisible(filterBarWanted && !showingCheck);
+    }
+
+    /**
+     * Carries the headline on the button itself, so a broken setup is visible from the board
+     * without opening anything.
+     */
+    private void updateSystemCheckButton() {
+        if (showingCheck) {
+            systemCheckButton.setText("Back to board");
+            systemCheckButton.setForeground(defaultButtonColor);
+            return;
+        }
+        if (lastCheck == null) {
+            systemCheckButton.setText("System check");
+            systemCheckButton.setForeground(defaultButtonColor);
+            return;
+        }
+        systemCheckButton.setText("System check \u2014 " + lastCheck.summary());
+        // A problem has to be visible from the board, not only to whoever thought to look.
+        SystemCheck.State state = lastCheck.getState();
+        systemCheckButton.setForeground(state == SystemCheck.State.FAILED
+            || state == SystemCheck.State.WARNING
+            ? stateColor(state) : defaultButtonColor);
+    }
+
+    private void populateCheckRows(@Nullable SystemCheck check) {
+        RowSink rows = new RowSink(checkPanel);
+        rows.add(runChecksButton);
+        rows.add(buildCheckNote());
+        if (check == null) {
+            rows.add(buildEmptyRow("Nothing has been checked yet. Press Run checks again."));
+        } else {
+            for (SystemCheck.Row row : check.getRows()) {
+                rows.add(buildCheckRow(row));
+            }
+        }
+
+        checkPanel.revalidate();
+        checkPanel.repaint();
+        checkRenderCount++;
+    }
+
+    /**
+     * Says up front that the report changes nothing, because the alternative way to find out
+     * whether a setup works is to claim a tile with a drop the team cannot get back.
+     */
+    private static JPanel buildCheckNote() {
+        JPanel row = new JPanel(new BorderLayout());
+        row.setBackground(ColorScheme.DARK_GRAY_COLOR);
+        row.setBorder(BorderFactory.createEmptyBorder(6, 0, 6, 0));
+        row.add(wrappingLabel("Reads your setup only. Nothing here claims a tile, changes the "
+            + "board, or writes to the sheet.", ColorScheme.MEDIUM_GRAY_COLOR),
+            BorderLayout.CENTER);
+        return row;
+    }
+
+    private static JPanel buildCheckRow(SystemCheck.Row check) {
+        JPanel row = new JPanel(new BorderLayout(0, 2));
+        row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+        row.setBorder(BorderFactory.createEmptyBorder(6, 6, 6, 6));
+
+        row.add(smallLabel(glyph(check.getState()) + " " + check.getName(),
+            stateColor(check.getState())), BorderLayout.NORTH);
+        // The detail and the remedy are wrapped, which escapes them. A team name comes from
+        // the organizer's sheet and a backend reason from a deployment the player does not
+        // control, and Swing would otherwise render either as markup.
+        row.add(wrappingLabel(check.getDetail(), OPEN_COLOR), BorderLayout.CENTER);
+
+        String action = check.getAction();
+        if (action != null) {
+            row.add(wrappingLabel(action, ColorScheme.LIGHT_GRAY_COLOR), BorderLayout.SOUTH);
+        }
+
+        return row;
+    }
+
+    private static String glyph(SystemCheck.State state) {
+        switch (state) {
+            case READY:
+                return "\u2713";
+            case WARNING:
+                return "\u26A0";
+            case FAILED:
+                return "\u2717";
+            case CHECKING:
+                return "\u2026";
+            default:
+                return "\u2013";
+        }
+    }
+
+    private static Color stateColor(SystemCheck.State state) {
+        switch (state) {
+            case READY:
+                return ColorScheme.PROGRESS_COMPLETE_COLOR;
+            case WARNING:
+                return ColorScheme.PROGRESS_INPROGRESS_COLOR;
+            case FAILED:
+                return STALE_COLOR;
+            default:
+                return ColorScheme.LIGHT_GRAY_COLOR;
+        }
+    }
+
+    /**
+     * Forget the last report, for shutdown. The panel outlives a plugin restart, so a button
+     * still reading "System check -- ready" would be describing a run that has ended.
+     */
+    public void resetSystemCheck() {
+        scheduleCheck(generation -> {
+            clearRows(checkPanel);
+            if (generation != checkRenderGeneration.get()) {
+                return;
+            }
+            lastCheck = null;
+            setSystemCheckVisible(false);
+            updateSystemCheckButton();
+            populateCheckRows(null);
+        });
+    }
+
+    /** The button exactly as a player reads it. */
+    String systemCheckButtonText() {
+        return systemCheckButton.getText();
+    }
+
+    /** Whether the report has replaced the board. */
+    boolean isShowingSystemCheck() {
+        return showingCheck;
+    }
+
+    /** How many report renders have finished; the same test seam as {@link #renderCount()}. */
+    int checkRenderCount() {
+        return checkRenderCount;
+    }
+
     /** Safe to call from any thread. */
     public void render(
         BingoBoard board,
@@ -466,9 +806,8 @@ public class BingoPanel extends PluginPanel {
         BoardView boardView,
         boolean hideCompletedTiles
     ) {
-        showingBoard = configured && board.isConfigured();
-        SwingUtilities.invokeLater(() ->
-            renderOnEdt(board, configured, boardView, hideCompletedTiles));
+        scheduleScreen(generation ->
+            renderOnEdt(generation, board, configured, boardView, hideCompletedTiles));
     }
 
     /**
@@ -535,15 +874,14 @@ public class BingoPanel extends PluginPanel {
     ) {
         staleReason = BingoErrors.describeBoardError(backendError);
         freshness = Freshness.REJECTED;
-        showingBoard = configured && board.isConfigured();
-        SwingUtilities.invokeLater(() ->
-            renderOnEdt(board, configured, boardView, hideCompletedTiles));
+        scheduleScreen(generation ->
+            renderOnEdt(generation, board, configured, boardView, hideCompletedTiles));
     }
 
     /** Safe to call from any thread. */
     public void renderLoading() {
-        showingBoard = false;
-        SwingUtilities.invokeLater(() -> renderMessage(
+        scheduleScreen(generation -> renderMessage(
+            generation,
             "Loading board",
             "Fetching your team's tiles\u2026"
         ));
@@ -556,8 +894,8 @@ public class BingoPanel extends PluginPanel {
      * connection actually explains.
      */
     public void renderLoadError() {
-        showingBoard = false;
-        SwingUtilities.invokeLater(() -> renderMessage(
+        scheduleScreen(generation -> renderMessage(
+            generation,
             "Couldn't load board",
             "Check your connection, then press Refresh"
         ));
@@ -569,27 +907,42 @@ public class BingoPanel extends PluginPanel {
      * {@code backendError} is the raw {@code error} value from the response.
      */
     public void renderLoadError(String backendError) {
-        String reason = describeBackendError(backendError);
-        showingBoard = false;
-        SwingUtilities.invokeLater(() -> renderMessage("Couldn't load board", reason));
+        // The wording lives in BingoErrors alongside the claim-failure phrasing, so the
+        // sidebar and the chat line cannot drift apart.
+        String reason = BingoErrors.describeBoardError(backendError);
+        scheduleScreen(generation -> renderMessage(generation, "Couldn't load board", reason));
+    }
+
+    /** Run one screen on the event thread unless a newer screen was requested first. */
+    private void scheduleScreen(IntConsumer screen) {
+        int generation = renderGeneration.incrementAndGet();
+        SwingUtilities.invokeLater(() -> {
+            if (generation == renderGeneration.get()) {
+                screen.accept(generation);
+            }
+        });
     }
 
     /**
-     * Turns a backend {@code error} value into something an organizer can act on.
-     * <p>
-     * The wording lives in {@link BingoErrors} alongside the claim-failure phrasing for the
-     * same reason, so the two surfaces cannot drift apart.
+     * Removes every row on the EDT without pumping the Swing event queue.
+     * {@code SwingUtil.fastRemoveAll} enters a nested event loop between child removals, which
+     * lets a later render run inside an earlier one and then get painted over.
      */
-    static String describeBackendError(@Nullable String backendError) {
-        return BingoErrors.describeBoardError(backendError);
+    private static void clearRows(JPanel panel) {
+        assert SwingUtilities.isEventDispatchThread();
+        panel.removeAll();
     }
 
     private void renderOnEdt(
+        int generation,
         BingoBoard board,
         boolean configured,
         BoardView boardView,
         boolean hideCompletedTiles
     ) {
+        if (generation != renderGeneration.get()) {
+            return;
+        }
         // Remembered so a filter change can redraw these same rows without a fetch.
         lastBoard = board;
         lastConfigured = configured;
@@ -597,32 +950,24 @@ public class BingoPanel extends PluginPanel {
         lastHideCompletedTiles = hideCompletedTiles;
         emptyState = "";
 
-        SwingUtil.fastRemoveAll(itemsPanel);
-
         if (!configured) {
-            headerLabel.setText("Not configured");
-            statusLabel.setForeground(LIVE_STATUS_COLOR);
-            statusLabel.setText("Set a Backend URL in the config");
-            freshnessLabel.setVisible(false);
-            filterBar.setVisible(false);
-            refreshItemsPanel();
-            renderCount++;
+            renderMessage(generation, "Not configured", "Set a Backend URL in the config");
             return;
         }
 
         if (!board.isConfigured()) {
-            headerLabel.setText("No team");
-            statusLabel.setForeground(LIVE_STATUS_COLOR);
-            statusLabel.setText("Your RSN is not on the Teams tab");
-            freshnessLabel.setVisible(false);
-            filterBar.setVisible(false);
-            refreshItemsPanel();
-            renderCount++;
+            renderMessage(generation, "No team", "Your RSN is not on the Teams tab");
             return;
         }
 
-        headerLabel.setText(staleReason == null
-            ? board.getTeam() : board.getTeam() + " \u2014 not live");
+        clearRows(itemsPanel);
+        if (generation != renderGeneration.get()) {
+            return;
+        }
+        showingBoard = true;
+
+        headerLabel.setText(boardText(staleReason == null
+            ? board.getTeam() : board.getTeam() + " \u2014 not live"));
         if (staleReason == null) {
             statusLabel.setForeground(LIVE_STATUS_COLOR);
             statusLabel.setText(board.getRemainingCount() + " of " + board.getTiles().size()
@@ -635,78 +980,126 @@ public class BingoPanel extends PluginPanel {
         }
         updateFreshnessLabel();
 
-        filterBar.setVisible(true);
+        setFilterBarWanted(true);
         updateFiltersToggle();
         BoardFilter filter = currentFilter();
 
         clearFiltersButton.setEnabled(filter.isActive());
 
-        GridBagConstraints c = new GridBagConstraints();
-        c.fill = GridBagConstraints.HORIZONTAL;
-        c.gridx = 0;
-        c.gridy = 0;
-        c.weightx = 1;
-
         // Filtering and sorting happen over a copy. The snapshot the detector matches drops
         // against is the same object either way, so nothing here can change what is claimable.
         List<BingoTile> tiles = filter.apply(board);
 
+        RowSink rows = new RowSink(itemsPanel);
         if (boardView == BoardView.POSSIBLE_ITEMS) {
-            for (BingoTile tile : tiles) {
-                if (tile.isClaimed()) {
-                    if (hideCompletedTiles) {
-                        continue;
-                    }
-                    for (BingoContribution credited : creditedContributions(tile)) {
-                        if (!filter.showsOption(tile, credited.getName(), true)) {
-                            continue;
-                        }
-                        itemsPanel.add(buildCreditedItemRow(tile, credited), c);
-                        c.gridy++;
-                    }
-                    continue;
-                }
-                Map<Integer, BingoContribution> credited = creditedById(tile);
-                for (BingoItem option : tile.getOptions()) {
-                    BingoContribution counted = credited.get(option.getId());
-                    if (counted == null) {
-                        if (!filter.showsOption(tile, option.getName(), false)) {
-                            continue;
-                        }
-                        itemsPanel.add(buildItemRow(tile, option), c);
-                        c.gridy++;
-                    } else if (!hideCompletedTiles) {
-                        // Keeping the row in place, struck through, is what tells a player
-                        // their drop was credited; dropping it just reshuffles the list.
-                        if (!filter.showsOption(tile, counted.getName(), true)) {
-                            continue;
-                        }
-                        itemsPanel.add(buildCreditedItemRow(tile, counted), c);
-                        c.gridy++;
-                    }
-                }
-            }
+            addOptionRows(rows, tiles, filter, hideCompletedTiles);
         } else {
-            for (BingoTile tile : tiles) {
-                if (hideCompletedTiles && tile.isClaimed()) {
-                    continue;
-                }
-                itemsPanel.add(buildTileRow(tile), c);
-                c.gridy++;
-            }
+            addTileRows(rows, tiles, hideCompletedTiles);
         }
 
-        if (c.gridy == 0 && !board.getTiles().isEmpty()) {
+        if (rows.isEmpty() && !board.getTiles().isEmpty()) {
             // An empty list is otherwise indistinguishable from a board with nothing left,
             // which is the one reading that would make a player stop hunting.
             emptyState = emptyStateFor(filter, hideCompletedTiles);
             if (!emptyState.isEmpty()) {
-                itemsPanel.add(buildEmptyRow(emptyState), c);
+                rows.add(buildEmptyRow(emptyState));
             }
         }
 
         refreshItemsPanel();
         renderCount++;
+    }
+
+    /** One row per tile, which is the view a player watches during an event. */
+    private void addTileRows(RowSink rows, List<BingoTile> tiles, boolean hideCompletedTiles) {
+        for (BingoTile tile : tiles) {
+            if (hideCompletedTiles && tile.isClaimed()) {
+                continue;
+            }
+            rows.add(buildTileRow(tile));
+        }
+    }
+
+    /**
+     * One row per item that could satisfy a tile, for deciding what to hunt.
+     * <p>
+     * A credited item keeps its row, struck through, rather than disappearing: that is what
+     * tells a player their drop was counted. Dropping the row instead just reshuffles the list
+     * under them, which reads like the item was never eligible.
+     */
+    private void addOptionRows(
+        RowSink rows,
+        List<BingoTile> tiles,
+        BoardFilter filter,
+        boolean hideCompletedTiles
+    ) {
+        for (BingoTile tile : tiles) {
+            if (tile.isClaimed()) {
+                // A completed tile has no options left to hunt, so it contributes only the
+                // items that finished it, and only while completed rows are being shown.
+                if (!hideCompletedTiles) {
+                    for (BingoContribution credited : creditedContributions(tile)) {
+                        addCreditedRow(rows, filter, tile, credited);
+                    }
+                }
+                continue;
+            }
+            Map<Integer, BingoContribution> credited = creditedById(tile);
+            for (BingoItem option : tile.getOptions()) {
+                BingoContribution counted = credited.get(option.getId());
+                if (counted == null) {
+                    if (filter.showsOption(tile, option.getName(), false)) {
+                        rows.add(buildItemRow(tile, option));
+                    }
+                } else if (!hideCompletedTiles) {
+                    addCreditedRow(rows, filter, tile, counted);
+                }
+            }
+        }
+    }
+
+    private void addCreditedRow(
+        RowSink rows,
+        BoardFilter filter,
+        BingoTile tile,
+        BingoContribution credited
+    ) {
+        if (filter.showsOption(tile, credited.getName(), true)) {
+            rows.add(buildCreditedItemRow(tile, credited));
+        }
+    }
+
+    /**
+     * Appends rows down a single {@link GridBagLayout} column.
+     * <p>
+     * Owns the row index and the constraints, so a caller adds a row instead of adding a
+     * component and remembering to advance a counter -- which the item view had to do at four
+     * separate call sites. Counting them is also what decides whether an empty-state line is
+     * needed, and that count has to include rows the filters dropped.
+     */
+    private static final class RowSink {
+
+        private final JPanel panel;
+        private final GridBagConstraints constraints = new GridBagConstraints();
+        private int count;
+
+        RowSink(JPanel panel) {
+            this.panel = panel;
+            constraints.fill = GridBagConstraints.HORIZONTAL;
+            constraints.gridx = 0;
+            constraints.gridy = 0;
+            constraints.weightx = 1;
+        }
+
+        void add(JComponent row) {
+            panel.add(row, constraints);
+            constraints.gridy++;
+            count++;
+        }
+
+        boolean isEmpty() {
+            return count == 0;
+        }
     }
 
     private static String emptyStateFor(BoardFilter filter, boolean hideCompletedTiles) {
@@ -720,29 +1113,36 @@ public class BingoPanel extends PluginPanel {
         return "";
     }
 
-    private JPanel buildEmptyRow(String message) {
+    private static JPanel buildEmptyRow(String message) {
         JPanel row = new JPanel(new BorderLayout());
         row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
         row.setBorder(BorderFactory.createEmptyBorder(8, 6, 8, 6));
-        // The width hint is what makes a long HTML label wrap instead of clipping in the
-        // fixed-width sidebar.
-        JLabel label = new JLabel("<html><body style='width:100%'>" + escape(message)
-            + "</body></html>");
-        label.setFont(FontManager.getRunescapeSmallFont());
-        label.setForeground(ColorScheme.LIGHT_GRAY_COLOR);
-        row.add(label, BorderLayout.CENTER);
+        row.add(wrappingLabel(message, ColorScheme.LIGHT_GRAY_COLOR), BorderLayout.CENTER);
         return row;
     }
 
-    private void renderMessage(String header, String status) {
-        SwingUtil.fastRemoveAll(itemsPanel);
+    /**
+     * Replace the rows with a header and one explanatory line.
+     * <p>
+     * Every screen that has no tiles on it goes through here -- loading, a failed or refused
+     * fetch, no backend configured, no team -- so they cannot drift apart on whether they
+     * clear the freshness line or hide the filter strip. Both must go: there is nothing for
+     * either to describe.
+     */
+    private void renderMessage(int generation, String header, String status) {
+        if (generation != renderGeneration.get()) {
+            return;
+        }
+        clearRows(itemsPanel);
+        if (generation != renderGeneration.get()) {
+            return;
+        }
+        showingBoard = false;
         headerLabel.setText(header);
         statusLabel.setForeground(LIVE_STATUS_COLOR);
         statusLabel.setText(status);
-        // There are no rows on screen, so there is nothing for a freshness line or a filter
-        // control to act on.
         freshnessLabel.setVisible(false);
-        filterBar.setVisible(false);
+        setFilterBarWanted(false);
         refreshItemsPanel();
         renderCount++;
     }
@@ -804,16 +1204,7 @@ public class BingoPanel extends PluginPanel {
         this.clock = clock;
     }
 
-    private volatile int renderCount;
-
-    /**
-     * How many renders have finished. A test seam, and one the panel cannot do without.
-     * <p>
-     * {@code SwingUtil.fastRemoveAll} pumps pending events while it tears down the old rows,
-     * so a task queued behind a render can be run from inside it, with the previous board
-     * still half on screen. Counting completed renders is what lets a test wait for the rows
-     * it asked for instead of reading the ones being taken apart.
-     */
+    /** Completed board/message render count, for tests waiting on asynchronous EDT renders. */
     int renderCount() {
         return renderCount;
     }
@@ -824,40 +1215,18 @@ public class BingoPanel extends PluginPanel {
     }
 
     private JPanel buildTileRow(BingoTile tile) {
-        JPanel row = new JPanel(new BorderLayout(6, 0));
-        row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
-        row.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
-
-        JLabel icon = new JLabel();
-        icon.setPreferredSize(new Dimension(36, 32));
+        JPanel row = itemRowPanel();
         Map<Integer, BingoContribution> creditedItems = creditedById(tile);
-        BingoItem iconItem = tile.getClaimedItem();
-        if (iconItem == null) {
-            for (BingoItem option : tile.getOptions()) {
-                if (!creditedItems.containsKey(option.getId())) {
-                    iconItem = option;
-                    break;
-                }
-            }
-        }
-        if (iconItem != null) {
-            AsyncBufferedImage image = itemManager.getImage(iconItem.getId());
-            image.addTo(icon);
-        }
-        row.add(icon, BorderLayout.WEST);
+        row.add(itemIcon(tileIconItem(tile, creditedItems)), BorderLayout.WEST);
 
-        JLabel name = new JLabel();
-        name.setFont(FontManager.getRunescapeSmallFont());
+        JLabel name;
         if (tile.isClaimed()) {
             String winner = tile.getClaimedItem() != null ? tile.getClaimedItem().getName() : null;
-            // Strikethrough via HTML is the only way to get it on a plain JLabel.
-            name.setText("<html><s>" + escape(tile.getName()) + "</s></html>");
-            name.setForeground(CLAIMED_COLOR);
-            name.setToolTipText("Claimed by " + tile.getClaimedBy() +
-                (winner == null ? "" : " with " + winner));
+            name = smallLabel(struckThrough(tile.getName()), CLAIMED_COLOR);
+            name.setToolTipText(boardText("Claimed by " + tile.getClaimedBy() +
+                (winner == null ? "" : " with " + winner)));
         } else {
-            name.setText(tile.getName());
-            name.setForeground(OPEN_COLOR);
+            name = smallLabel(boardText(tile.getName()), OPEN_COLOR);
             StringJoiner credited = new StringJoiner(", ");
             for (BingoContribution contribution : tile.getClaimedItems()) {
                 credited.add(contribution.getName());
@@ -866,51 +1235,67 @@ public class BingoPanel extends PluginPanel {
             for (BingoItem option : tile.getOptions()) {
                 if (!creditedItems.containsKey(option.getId())) missing.add(option.getName());
             }
-            name.setToolTipText((tile.getClaimedItems().isEmpty() ? "" :
-                "Credited: " + credited + ". ") + "Still eligible: " + missing);
+            name.setToolTipText(boardText((tile.getClaimedItems().isEmpty() ? "" :
+                "Credited: " + credited + ". ") + "Still eligible: " + missing));
         }
         row.add(name, BorderLayout.CENTER);
 
         if (tile.isClaimed() && tile.getClaimedBy() != null) {
-            JLabel by = new JLabel(tile.getClaimedBy());
-            by.setFont(FontManager.getRunescapeSmallFont());
-            by.setForeground(ColorScheme.PROGRESS_COMPLETE_COLOR);
-            row.add(by, BorderLayout.EAST);
-        } else if (tile.getRequired() > 1 || tile.getProgress() > 0) {
-            JLabel progress = new JLabel(tile.getProgress() + "/" + tile.getRequired());
-            progress.setFont(FontManager.getRunescapeSmallFont());
-            progress.setForeground(ColorScheme.PROGRESS_INPROGRESS_COLOR);
-            row.add(progress, BorderLayout.EAST);
+            row.add(smallLabel(boardText(tile.getClaimedBy()),
+                ColorScheme.PROGRESS_COMPLETE_COLOR), BorderLayout.EAST);
+        } else {
+            addProgressLabel(row, tile, null);
         }
 
         return row;
     }
 
     private JPanel buildItemRow(BingoTile tile, BingoItem option) {
-        JPanel row = new JPanel(new BorderLayout(6, 0));
-        row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
-        row.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
+        JPanel row = itemRowPanel();
+        row.add(itemIcon(option), BorderLayout.WEST);
 
-        JLabel icon = new JLabel();
-        icon.setPreferredSize(new Dimension(36, 32));
-        itemManager.getImage(option.getId()).addTo(icon);
-        row.add(icon, BorderLayout.WEST);
-
-        JLabel name = new JLabel(option.getName());
-        name.setFont(FontManager.getRunescapeSmallFont());
-        name.setForeground(OPEN_COLOR);
-        name.setToolTipText("Eligible for " + tile.getName());
+        JLabel name = smallLabel(boardText(option.getName()), OPEN_COLOR);
+        name.setToolTipText(boardText("Eligible for " + tile.getName()));
         row.add(name, BorderLayout.CENTER);
 
-        if (tile.getRequired() > 1 || tile.getProgress() > 0) {
-            JLabel progress = new JLabel(tile.getProgress() + "/" + tile.getRequired());
-            progress.setFont(FontManager.getRunescapeSmallFont());
-            progress.setForeground(ColorScheme.PROGRESS_INPROGRESS_COLOR);
-            progress.setToolTipText(tile.getName());
-            row.add(progress, BorderLayout.EAST);
-        }
+        addProgressLabel(row, tile, tile.getName());
 
         return row;
+    }
+
+    /**
+     * The item whose icon stands for the tile: the winning drop once it is complete, and
+     * otherwise the first option still worth hunting. Null only for a tile with no options at
+     * all, which leaves the icon slot blank rather than guessing.
+     */
+    @Nullable
+    private static BingoItem tileIconItem(
+        BingoTile tile,
+        Map<Integer, BingoContribution> creditedItems
+    ) {
+        if (tile.getClaimedItem() != null) {
+            return tile.getClaimedItem();
+        }
+        for (BingoItem option : tile.getOptions()) {
+            if (!creditedItems.containsKey(option.getId())) {
+                return option;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The {@code n/m} counter, shown only once there is something to count. A one-of-one tile
+     * with no progress would otherwise read "0/1", which is just the open state spelled out.
+     */
+    private static void addProgressLabel(JPanel row, BingoTile tile, @Nullable String tooltip) {
+        if (tile.getRequired() <= 1 && tile.getProgress() <= 0) {
+            return;
+        }
+        JLabel progress = smallLabel(tile.getProgress() + "/" + tile.getRequired(),
+            ColorScheme.PROGRESS_INPROGRESS_COLOR);
+        progress.setToolTipText(tooltip == null ? null : boardText(tooltip));
+        row.add(progress, BorderLayout.EAST);
     }
 
     /**
@@ -928,34 +1313,22 @@ public class BingoPanel extends PluginPanel {
     }
 
     private JPanel buildCreditedItemRow(BingoTile tile, BingoContribution credited) {
-        JPanel row = new JPanel(new BorderLayout(6, 0));
-        row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
-        row.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
-
-        JLabel icon = new JLabel();
-        icon.setPreferredSize(new Dimension(36, 32));
-        itemManager.getImage(credited.getId()).addTo(icon);
-        row.add(icon, BorderLayout.WEST);
+        JPanel row = itemRowPanel();
+        row.add(itemIcon(credited.getId()), BorderLayout.WEST);
 
         String claimedBy = credited.getClaimedBy() != null
             ? credited.getClaimedBy() : tile.getClaimedBy();
 
-        JLabel name = new JLabel();
-        name.setFont(FontManager.getRunescapeSmallFont());
-        // Strikethrough via HTML is the only way to get it on a plain JLabel.
-        name.setText("<html><s>" + escape(credited.getName()) + "</s></html>");
-        name.setForeground(CLAIMED_COLOR);
-        name.setToolTipText((tile.isClaimed()
+        JLabel name = smallLabel(struckThrough(credited.getName()), CLAIMED_COLOR);
+        name.setToolTipText(boardText((tile.isClaimed()
             ? "Completed " + tile.getName()
             : "Already counted toward " + tile.getName())
-            + (claimedBy == null ? "" : " by " + claimedBy));
+            + (claimedBy == null ? "" : " by " + claimedBy)));
         row.add(name, BorderLayout.CENTER);
 
         if (claimedBy != null) {
-            JLabel by = new JLabel(claimedBy);
-            by.setFont(FontManager.getRunescapeSmallFont());
-            by.setForeground(ColorScheme.PROGRESS_COMPLETE_COLOR);
-            row.add(by, BorderLayout.EAST);
+            row.add(smallLabel(boardText(claimedBy), ColorScheme.PROGRESS_COMPLETE_COLOR),
+                BorderLayout.EAST);
         }
 
         return row;
@@ -967,6 +1340,96 @@ public class BingoPanel extends PluginPanel {
             credited.put(contribution.getId(), contribution);
         }
         return credited;
+    }
+
+    // ------------------------------------------------------------------
+    // widget helpers
+    //
+    // Every row in both views is the same shape -- a dark panel of small-font labels, some of
+    // them wrapped, some carrying an item icon -- so the shape lives here once. Building it
+    // inline per row is how three row builders drifted into three slightly different paddings
+    // and two different ways of escaping a name.
+    // ------------------------------------------------------------------
+
+    /** The standard tile/item row: dark, padded, and laid out icon / name / trailing label. */
+    private static JPanel itemRowPanel() {
+        JPanel row = new JPanel(new BorderLayout(6, 0));
+        row.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+        row.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
+        return row;
+    }
+
+    private static JLabel smallLabel(String text, Color foreground) {
+        JLabel label = new JLabel(text);
+        label.setFont(FontManager.getRunescapeSmallFont());
+        label.setForeground(foreground);
+        return label;
+    }
+
+    /**
+     * A label that wraps rather than clipping, for anything longer than a few words.
+     * <p>
+     * The width hint is what makes an HTML label wrap in the fixed-width sidebar. Wrapping
+     * means rendering as HTML, so the text is escaped here rather than at each call site --
+     * most of these strings come from the organizer's sheet or the backend.
+     */
+    private static JLabel wrappingLabel(String text, Color foreground) {
+        return smallLabel("<html><body style='width:100%'>" + escape(text) + "</body></html>",
+            foreground);
+    }
+
+    /**
+     * An item icon slot of fixed size, so rows line up whether or not an image has loaded.
+     * <p>
+     * A null item leaves the slot blank rather than dropping it, which keeps the names in one
+     * column on a tile that has no options to picture.
+     */
+    private JLabel itemIcon(@Nullable BingoItem item) {
+        JLabel icon = emptyIcon();
+        if (item != null) {
+            itemManager.getImage(item.getId()).addTo(icon);
+        }
+        return icon;
+    }
+
+    private JLabel itemIcon(int itemId) {
+        JLabel icon = emptyIcon();
+        itemManager.getImage(itemId).addTo(icon);
+        return icon;
+    }
+
+    private static JLabel emptyIcon() {
+        JLabel icon = new JLabel();
+        icon.setPreferredSize(new Dimension(36, 32));
+        return icon;
+    }
+
+    /** Strikethrough via HTML is the only way to get it on a plain JLabel. */
+    private static String struckThrough(String text) {
+        return "<html><s>" + escape(text) + "</s></html>";
+    }
+
+    /**
+     * Text from the board, made safe to hand straight to a label or a tooltip.
+     * <p>
+     * Swing renders a string as HTML when it starts with {@code <html>}, and a tile name, item
+     * name, team, or player name is whatever the organizer's sheet says -- or whatever a
+     * backend the player does not control chose to return. Left alone, such a value can render
+     * as markup, and Swing's HTML supports {@code <img src>}, so the board could make the
+     * client fetch a URL of the backend's choosing. {@link BingoErrors} already keeps backend
+     * error text from leading a label for this reason; these are the same strings from the
+     * same source.
+     * <p>
+     * Only a leading {@code <html>} switches the mode, so ordinary text is returned untouched
+     * and keeps a plain label's ellipsis truncation. A value that would switch it is escaped
+     * into an HTML label instead, which renders it literally.
+     */
+    private static String boardText(@Nullable String text) {
+        if (text == null) {
+            return "";
+        }
+        // The predicate Swing itself uses, rather than a second copy of it that could drift.
+        return BasicHTML.isHTMLString(text) ? "<html>" + escape(text) + "</html>" : text;
     }
 
     private static String escape(String text) {

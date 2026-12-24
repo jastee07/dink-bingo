@@ -39,11 +39,22 @@ const sheetReadsUnderLock = [];
 // Rejected-auth diagnostics live here instead of the Audit tab; see noteRejectedAuth.
 const scriptCache = {};
 
+// Sheets treats a leading apostrophe in front of =, +, -, or @ as a text marker, not as
+// cell content. Keep this prefix list in sync with FORMULA_PREFIX in Code.gs. The raw row
+// in `sheets` keeps the marker (so a test can see the cell was stored as text). getValues()
+// returns the original characters, which is what replay compares.
+function sheetCellValue(cell) {
+  if (typeof cell === "string" && cell.charAt(0) === "'" && "=+-@".indexOf(cell.charAt(1)) !== -1) {
+    return cell.slice(1);
+  }
+  return cell;
+}
+
 function fakeSheet(name) {
   return {
     getDataRange() {
       if (lockDepth > 0) sheetReadsUnderLock.push(name);
-      return { getValues: () => sheets[name].map(row => row.slice()) };
+      return { getValues: () => sheets[name].map(row => row.map(sheetCellValue)) };
     },
     appendRow(row) {
       sheets[name].push(row.slice());
@@ -136,13 +147,78 @@ function output(result) {
   return JSON.parse(result.text);
 }
 
+// setupLeaderboard's formulas, captured by running it against a recording sheet.
+//
+// Previously these were scraped out of Code.gs with a regex over the source text and
+// re-evaluated, which only worked while every formula was one self-contained literal laid out
+// in exactly the expected shape. Running the real function instead tests what an organizer
+// would actually get, and does not care how the formula is assembled.
+const leaderboardFormulas = (() => {
+  const formulas = {};
+  const range = cell => ({
+    setFormula(formula) {
+      formulas[cell] = formula;
+      return this;
+    },
+    setValue() {
+      return this;
+    },
+    setValues() {
+      return this;
+    },
+    setBackground() {
+      return this;
+    },
+    setFontWeight() {
+      return this;
+    },
+    setFontColor() {
+      return this;
+    },
+    setFontSize() {
+      return this;
+    },
+    setNumberFormat() {
+      return this;
+    },
+    clearContent() {
+      return this;
+    }
+  });
+  const sheet = {
+    getRange: range,
+    getMaxColumns: () => 100,
+    insertColumnsAfter() {},
+    setColumnWidth() {},
+    setColumnWidths() {},
+    setFrozenColumns() {},
+    setTabColor() {},
+    setConditionalFormatRules() {}
+  };
+  // setupLeaderboard builds conditional format rules; the chained builder is stubbed here
+  // because the rules themselves are formatting, not the derived values under test.
+  const ruleBuilder = {
+    whenTextStartsWith: () => ruleBuilder,
+    whenTextDoesNotContain: () => ruleBuilder,
+    setBackground: () => ruleBuilder,
+    setFontColor: () => ruleBuilder,
+    setRanges: () => ruleBuilder,
+    build: () => ({})
+  };
+  const previous = context.SpreadsheetApp.newConditionalFormatRule;
+  context.SpreadsheetApp.newConditionalFormatRule = () => ruleBuilder;
+  try {
+    context.setupLeaderboard(sheet);
+  } finally {
+    context.SpreadsheetApp.newConditionalFormatRule = previous;
+  }
+  return formulas;
+})();
+
 function generatedFormula(cell) {
-  const pattern = new RegExp(
-    `sh\\.getRange\\('${cell}'\\)\\.setFormula\\(\\n([\\s\\S]*?)\\n  \\);`
-  );
-  const match = code.match(pattern);
-  assert(match, `missing generated formula for ${cell}`);
-  return vm.runInNewContext(match[1].trim());
+  const formula = leaderboardFormulas[cell];
+  assert(formula, `missing generated formula for ${cell}`);
+  return formula;
 }
 
 function assertBalancedFormula(cell) {
@@ -561,6 +637,46 @@ assert(
 assert(
   generatedFormula("E26").includes('progress&\"/\"&needed'),
   "the team matrix must display partial K-of-N progress"
+);
+
+// Completed and Remaining Tiles must partition the board, as must Points and Remaining
+// Points. They are the same count either side of the threshold, so the pair has to differ
+// only in the comparator: any other difference means a team's completed and remaining columns
+// no longer add up to the whole board.
+[["B5", "D5"], ["C5", "E5"]].forEach(([done, left]) => {
+  assert.strictEqual(
+    generatedFormula(done).replace(">=needed", "<needed"),
+    generatedFormula(left),
+    `${done} and ${left} must be the same expression either side of the threshold`
+  );
+});
+
+// Every column that reads required_count has to default a blank one to 1, exactly as
+// buildTileCatalog does, or a tile the organizer left blank reads as unreachable.
+["B5", "C5", "D5", "E5", "E26"].forEach(cell => {
+  assert(
+    generatedFormula(cell).includes('IF(value="",1,value)'),
+    cell + " must treat a blank required_count as 1, as the backend does"
+  );
+});
+
+// A tab's header row is the backend's contract with the sheet, so the two ways of creating
+// one must agree. setupSheet builds every tab from SHEET_HEADERS and upgradeGroupedTiles adds
+// Attempts from the same place; a hand-written second copy is how a column gets added for new
+// events and forgotten for upgraded ones.
+// Array.from because SHEET_HEADERS is built inside the vm context and its arrays carry that
+// context's prototype, which deepStrictEqual compares.
+["Items", "Teams", "Claims", "Audit", "Attempts", "Config"].forEach(tab => {
+  assert.deepStrictEqual(
+    Array.from(context.SHEET_HEADERS[tab]),
+    sheets[tab][0],
+    tab + "'s schema must match the header row these tests run against"
+  );
+});
+const upgradeSource = code.slice(code.indexOf("function upgradeGroupedTiles"));
+assert(
+  !/appendRow\(\s*\[\s*'claim_id'/.test(upgradeSource),
+  "upgradeGroupedTiles must create Attempts from SHEET_HEADERS, not its own column list"
 );
 
 // ---------------------------------------------------------------------------
@@ -1182,5 +1298,860 @@ sheets.Attempts = ledgerRows;
 
 sheets.Claims = claimsBeforeLedger;
 sheets.Teams = teamsBeforeLedger;
+
+// ---------------------------------------------------------------------------
+// Each rejectClaim branch records one Audit row and one Attempts row, and a retry of that
+// claim id returns the same decision after the sheet has changed underneath it. A new claim
+// id, issued after that change, is the control: it must see the new state, or the test
+// would pass even if the retry were re-evaluated instead of replayed.
+// ---------------------------------------------------------------------------
+
+const rejectClaimSnapshot = ["Items", "Teams", "Claims", "Audit", "Attempts", "Config"]
+  .reduce((saved, name) => {
+    saved[name] = sheets[name].map(row => row.slice());
+    return saved;
+  }, {});
+
+function participantClaim(overrides) {
+  return Object.assign({
+    token: "participant-secret",
+    rsn: "Jake",
+    itemId: 4151,
+    itemName: "Abyssal whip",
+    source: "test"
+  }, overrides);
+}
+
+function assertRejectClaimRecorded(label, request, mutate, freshRequest) {
+  const claimsBefore = sheets.Claims.length;
+  const auditBefore = sheets.Audit.length;
+  const attemptsBefore = sheets.Attempts.length;
+  const first = output(context.handleClaim(request));
+
+  const auditAdded = sheets.Audit.slice(auditBefore);
+  const attemptsAdded = sheets.Attempts.slice(attemptsBefore);
+  assert.strictEqual(auditAdded.length, 1, label + " writes one Audit row");
+  assert.strictEqual(attemptsAdded.length, 1, label + " writes one Attempts row");
+  assert.strictEqual(String(auditAdded[0][3]), first.status, label + " Audit result");
+  assert.strictEqual(String(attemptsAdded[0][0]), request.claimId, label + " Attempts claim id");
+  assert.strictEqual(String(attemptsAdded[0][4]), first.status, label + " Attempts status");
+  assert.strictEqual(sheets.Claims.length, claimsBefore, label + " writes no Claims row");
+
+  mutate();
+  const fresh = output(context.handleClaim(freshRequest));
+  assert.notStrictEqual(
+    fresh.status,
+    first.status,
+    label + " control: a new claim id is evaluated against the sheet now"
+  );
+
+  const auditAfter = sheets.Audit.length;
+  const attemptsAfter = sheets.Attempts.length;
+  const claimsAfter = sheets.Claims.length;
+  const replay = output(context.handleClaim(request));
+  assert.strictEqual(replay.status, first.status, label + " replay keeps the original status");
+  assert.strictEqual(replay.replay, true, label + " replay is marked as one");
+  // The fields describe() reads. A completed-tile duplicate's body names the contribution
+  // that finished the tile, while the ledger names the item that was submitted: that is
+  // what makes a reused claim id fail closed, and the chat line only needs the tile.
+  ["tileId", "tileName", "complete", "team"].forEach(field => {
+    if (Object.prototype.hasOwnProperty.call(first, field)) {
+      assert.strictEqual(replay[field], first[field], label + " replay keeps " + field);
+    }
+  });
+  if (first.itemId === request.itemId) {
+    assert.strictEqual(replay.itemId, first.itemId, label + " replay keeps itemId");
+    if (first.itemName != null) {
+      assert.strictEqual(replay.itemName, first.itemName, label + " replay keeps itemName");
+    }
+  }
+  const again = output(context.handleClaim(request));
+  assert.deepStrictEqual(again, replay, label + " a second replay returns the same response");
+  assert.strictEqual(sheets.Audit.length, auditAfter, label + " replay writes no Audit row");
+  assert.strictEqual(sheets.Attempts.length, attemptsAfter, label + " replay writes no Attempts row");
+  assert.strictEqual(sheets.Claims.length, claimsAfter, label + " replay writes no Claims row");
+  return first;
+}
+
+function resetClaimWorld() {
+  sheets.Items = [
+    ["tile_id", "tile_name", "item_id", "item_name", "points", "required_count", "notes"],
+    ["rare-drop", "Any rare drop", 4151, "Abyssal whip", 3, 1, ""],
+    ["rare-drop", "Any rare drop", 21034, "Dexterous prayer scroll", 3, 1, ""],
+    ["pair", "Any two", 111, "Item A", 1, 2, ""],
+    ["pair", "Any two", 222, "Item B", 1, 2, ""]
+  ];
+  sheets.Teams = [["rsn", "team"], ["jake", "Team One"]];
+  sheets.Claims = [[
+    "team", "tile_id", "tile_name", "item_id", "item_name", "rsn", "claimed_at",
+    "claim_id", "source", "progress_after", "completed_tile"
+  ]];
+  sheets.Config = [
+    ["key", "value"],
+    ["token", "participant-secret"],
+    ["admin_token", "organizer-secret"]
+  ];
+}
+
+resetClaimWorld();
+sheets.Config.push(["event_start", new Date(Date.now() + 60 * 60 * 1000)]);
+assertRejectClaimRecorded(
+  "event_closed",
+  participantClaim({ claimId: "reject-closed", itemId: 4151, itemName: "Abyssal whip" }),
+  () => { sheets.Config.pop(); },
+  participantClaim({ claimId: "reject-closed-fresh", itemId: 4151, itemName: "Abyssal whip" })
+);
+
+resetClaimWorld();
+assertRejectClaimRecorded(
+  "not_on_team",
+  participantClaim({
+    claimId: "reject-team", rsn: "Ghost", itemId: 4151, itemName: "Abyssal whip"
+  }),
+  () => { sheets.Teams.push(["Ghost", "Team One"]); },
+  participantClaim({
+    claimId: "reject-team-fresh", rsn: "Ghost", itemId: 4151, itemName: "Abyssal whip"
+  })
+);
+
+resetClaimWorld();
+assertRejectClaimRecorded(
+  "not_on_board",
+  participantClaim({ claimId: "reject-board", itemId: 995, itemName: "Coins" }),
+  () => { sheets.Items.push(["coins", "Coins", 995, "Coins", 1, 1, ""]); },
+  participantClaim({ claimId: "reject-board-fresh", itemId: 995, itemName: "Coins" })
+);
+
+resetClaimWorld();
+const completedTile = output(context.handleClaim(
+  participantClaim({ claimId: "reject-complete-setup" })
+));
+assert.strictEqual(completedTile.status, "claimed");
+const tileDuplicate = assertRejectClaimRecorded(
+  "duplicate tile_complete",
+  participantClaim({
+    claimId: "reject-tile-complete",
+    itemId: 21034,
+    itemName: "Dexterous prayer scroll"
+  }),
+  () => { sheets.Claims = [sheets.Claims[0].slice()]; },
+  participantClaim({
+    claimId: "reject-tile-complete-fresh",
+    itemId: 21034,
+    itemName: "Dexterous prayer scroll"
+  })
+);
+assert.strictEqual(tileDuplicate.duplicateReason, "tile_complete");
+
+resetClaimWorld();
+const progressedTile = output(context.handleClaim(participantClaim({
+  claimId: "reject-progress-setup",
+  itemId: 111,
+  itemName: "Item A"
+})));
+assert.strictEqual(progressedTile.status, "progress");
+const itemDuplicate = assertRejectClaimRecorded(
+  "duplicate item_recorded",
+  participantClaim({
+    claimId: "reject-item-recorded",
+    itemId: 111,
+    itemName: "Item A"
+  }),
+  () => { sheets.Claims = [sheets.Claims[0].slice()]; },
+  participantClaim({
+    claimId: "reject-item-recorded-fresh",
+    itemId: 111,
+    itemName: "Item A"
+  })
+);
+assert.strictEqual(itemDuplicate.duplicateReason, "item_recorded");
+
+Object.keys(rejectClaimSnapshot).forEach(name => {
+  sheets[name] = rejectClaimSnapshot[name];
+});
+
+// ---------------------------------------------------------------------------
+// Caller-controlled cells are stored as text, never as formulas (#59).
+//
+// The event token is enough to send source, claimId, itemName, or rsn starting with
+// =, +, -, or @. Those cells share a spreadsheet with admin_token. The raw row keeps
+// Sheets' leading apostrophe; getValues() (and therefore replay) sees the original text.
+// ---------------------------------------------------------------------------
+
+const formulaSnapshot = ["Items", "Teams", "Claims", "Audit", "Attempts"].reduce((saved, name) => {
+  saved[name] = sheets[name].map(row => row.slice());
+  return saved;
+}, {});
+
+sheets.Items = [
+  ["tile_id", "tile_name", "item_id", "item_name", "points", "required_count", "notes"],
+  ["rare-drop", "Any rare drop", 4151, "Abyssal whip", 3, 1, ""],
+  ["11832", "Bandos chestplate", 11832, "Bandos chestplate", 1, 1, ""]
+];
+sheets.Teams = [["rsn", "team"], ["jake", "Team One"]];
+sheets.Claims = [formulaSnapshot.Claims[0].slice()];
+sheets.Attempts = [formulaSnapshot.Attempts[0].slice()];
+sheets.Audit = [formulaSnapshot.Audit[0].slice()];
+
+["Collection log", "General Graardor", "Nex", "Abyssal demon"].forEach(source => {
+  assert.strictEqual(context.sheetText(source), source, source + " must be stored unchanged");
+});
+["=", "+", "-", "@"].forEach(prefix => {
+  const value = prefix + '1+1';
+  assert.strictEqual(context.sheetText(value), "'" + value);
+  assert.strictEqual(
+    context.readSheetText("'" + value),
+    value,
+    "a preserved text marker still matches the claim id"
+  );
+  assert.strictEqual(
+    context.readSheetText(value),
+    value,
+    "a marker Sheets already consumed still matches the claim id"
+  );
+});
+assert.strictEqual(context.sheetText(4151), 4151);
+assert.strictEqual(context.sheetText(""), "");
+assert.strictEqual(context.readSheetText("'Collection log"), "'Collection log");
+
+const claimColumns = sheets.Claims[0];
+const attemptColumns = sheets.Attempts[0];
+const claimIdColumn = claimColumns.indexOf("claim_id");
+const sourceColumn = claimColumns.indexOf("source");
+const claimItemColumn = claimColumns.indexOf("item_name");
+const attemptClaimColumn = attemptColumns.indexOf("claim_id");
+const attemptRsnColumn = attemptColumns.indexOf("rsn");
+const attemptItemColumn = attemptColumns.indexOf("item_name");
+
+const collection = output(context.handleClaim({
+  token: "participant-secret",
+  rsn: "Jake",
+  itemId: 11832,
+  itemName: "Bandos chestplate",
+  source: "Collection log",
+  claimId: "collection-log-1"
+}));
+assert.strictEqual(collection.status, "claimed");
+assert.strictEqual(sheets.Claims[1][sourceColumn], "Collection log");
+assert.strictEqual(sheets.Claims[1][claimIdColumn], "collection-log-1");
+assert.strictEqual(sheets.Claims[1][claimItemColumn], "Bandos chestplate");
+const collectionReplay = output(context.handleClaim({
+  token: "participant-secret",
+  rsn: "Jake",
+  itemId: 11832,
+  claimId: "collection-log-1"
+}));
+assert.strictEqual(collectionReplay.replay, true);
+assert.strictEqual(sheets.Claims.length, 2, "a normal claim id still replays from the sheet");
+
+const formulaSource = '=IMPORTDATA("https://example.invalid/sheet")';
+const formulaClaimId = "+1+1";
+const accepted = output(context.handleClaim({
+  token: "participant-secret",
+  rsn: "Jake",
+  itemId: 4151,
+  itemName: "Abyssal whip",
+  source: formulaSource,
+  claimId: formulaClaimId,
+  admin_token: "organizer-secret",
+  discord_webhook: "https://discord.invalid/webhook"
+}));
+assert.strictEqual(accepted.status, "claimed");
+assert.strictEqual(sheets.Claims[2][claimIdColumn], "'" + formulaClaimId);
+assert.strictEqual(sheets.Claims[2][sourceColumn], "'" + formulaSource);
+assert.strictEqual(sheets.Claims[2][claimItemColumn], "Abyssal whip");
+const acceptedAudit = sheets.Audit[sheets.Audit.length - 1];
+const acceptedPayload = JSON.parse(acceptedAudit[5]);
+assert.strictEqual(acceptedPayload.source, formulaSource);
+assert.strictEqual(acceptedPayload.claimId, formulaClaimId);
+assert.strictEqual(acceptedPayload.token, undefined);
+assert.strictEqual(acceptedPayload.admin_token, undefined);
+assert.strictEqual(acceptedPayload.discord_webhook, undefined);
+assert(!acceptedAudit[5].includes("participant-secret"));
+assert(!acceptedAudit[5].includes("organizer-secret"));
+assert(!acceptedAudit[5].includes("discord"));
+assert.strictEqual(acceptedAudit[5].charAt(0), "{", "audit JSON itself must not be a formula");
+const formulaReplay = output(context.handleClaim({
+  token: "participant-secret",
+  rsn: "Jake",
+  itemId: 4151,
+  itemName: "Abyssal whip",
+  source: formulaSource,
+  claimId: formulaClaimId
+}));
+assert.strictEqual(formulaReplay.status, "claimed");
+assert.strictEqual(formulaReplay.replay, true);
+assert.strictEqual(sheets.Claims.length, 3, "a formula-shaped claim id must replay, not claim twice");
+assert.strictEqual(sheets.Audit.length, 3, "an accepted replay writes no second audit row");
+
+const attemptSource = "@SUM(A1)";
+const attemptClaimId = "-1+1";
+const attemptItemName = "@Coins";
+const offBoard = output(context.handleClaim({
+  token: "participant-secret",
+  rsn: "Jake",
+  itemId: 995,
+  itemName: attemptItemName,
+  source: attemptSource,
+  claimId: attemptClaimId,
+  admin_token: "organizer-secret",
+  discord_webhook: "https://discord.invalid/webhook"
+}));
+assert.strictEqual(offBoard.status, "not_on_board");
+const attemptRow = sheets.Attempts[sheets.Attempts.length - 1];
+assert.strictEqual(attemptRow[attemptClaimColumn], "'" + attemptClaimId);
+assert.strictEqual(attemptRow[attemptColumns.indexOf("status")], "not_on_board");
+assert.strictEqual(attemptRow[attemptItemColumn], "'" + attemptItemName);
+const offBoardAudit = sheets.Audit[sheets.Audit.length - 1];
+assert.strictEqual(offBoardAudit[3], "not_on_board");
+const offBoardPayload = JSON.parse(offBoardAudit[5]);
+assert.strictEqual(offBoardPayload.source, attemptSource);
+assert.strictEqual(offBoardPayload.claimId, attemptClaimId);
+assert.strictEqual(offBoardPayload.token, undefined);
+assert.strictEqual(offBoardPayload.admin_token, undefined);
+assert.strictEqual(offBoardPayload.discord_webhook, undefined);
+assert(!offBoardAudit[5].includes("participant-secret"));
+assert(!offBoardAudit[5].includes("organizer-secret"));
+assert(!offBoardAudit[5].includes("discord"));
+assert(!JSON.stringify(attemptRow).includes("participant-secret"));
+assert(!JSON.stringify(attemptRow).includes("organizer-secret"));
+const offBoardReplay = output(context.handleClaim({
+  token: "participant-secret",
+  rsn: "Jake",
+  itemId: 995,
+  itemName: attemptItemName,
+  source: attemptSource,
+  claimId: attemptClaimId
+}));
+assert.strictEqual(offBoardReplay.status, "not_on_board");
+assert.strictEqual(offBoardReplay.replay, true);
+assert.strictEqual(offBoardReplay.itemName, attemptItemName);
+assert.strictEqual(sheets.Attempts.length, 2, "a formula-shaped rejection claim id must replay");
+
+const formulaRsn = '=IMPORTRANGE("https://docs.google.com/spreadsheets/d/x","Config!A1")';
+const rsnRejection = output(context.handleClaim({
+  token: "participant-secret",
+  rsn: formulaRsn,
+  itemId: 4151,
+  itemName: "Abyssal whip",
+  source: "General Graardor",
+  claimId: "formula-rsn-1"
+}));
+assert.strictEqual(rsnRejection.status, "not_on_team");
+const rsnAttempt = sheets.Attempts[sheets.Attempts.length - 1];
+assert.strictEqual(rsnAttempt[attemptClaimColumn], "formula-rsn-1");
+assert.strictEqual(rsnAttempt[attemptRsnColumn], "'" + formulaRsn.toLowerCase());
+const rsnAudit = sheets.Audit[sheets.Audit.length - 1];
+assert.strictEqual(rsnAudit[1], "'" + formulaRsn.toLowerCase());
+const rsnPayload = JSON.parse(rsnAudit[5]);
+assert.strictEqual(rsnPayload.source, "General Graardor");
+assert.strictEqual(rsnPayload.rsn, formulaRsn);
+assert(!rsnAudit[5].includes("participant-secret"));
+const rsnReplay = output(context.handleClaim({
+  token: "participant-secret",
+  rsn: formulaRsn,
+  itemId: 4151,
+  claimId: "formula-rsn-1"
+}));
+assert.strictEqual(rsnReplay.status, "not_on_team");
+assert.strictEqual(rsnReplay.replay, true);
+
+assert(!code.includes("sheet(SHEET_CLAIMS).appendRow"));
+assert(!code.includes("sheet(SHEET_ATTEMPTS).appendRow"));
+assert(!code.includes("sheet(SHEET_AUDIT).appendRow"));
+assert(!/\bUrlFetchApp\s*\./.test(code), "the backend must not call UrlFetchApp");
+assert.strictEqual(lockDepth, 0, "the formula-text paths released the script lock");
+
+Object.keys(formulaSnapshot).forEach(name => {
+  sheets[name] = formulaSnapshot[name];
+});
+
+// ---------------------------------------------------------------------------
+// Organizer tools: validateEvent (#47) and startNewEvent (#40).
+//
+// These read and write whole tabs, so they run against a small in-memory workbook in their own
+// vm context rather than the row-array stubs above.
+// ---------------------------------------------------------------------------
+
+function columnNumber(letters) {
+  return letters.split("").reduce((n, letter) => n * 26 + letter.charCodeAt(0) - 64, 0);
+}
+
+function organizerWorld(tabs) {
+  const events = [];
+  const logs = [];
+  const alerts = [];
+  const world = {
+    events, logs, alerts, tabs: new Map(), maxRows: 1000, held: false, uuid: 0,
+    answer: { button: "OK", text: "NEW EVENT" }, prompts: 0, onSleep() {}, failOn: {}
+  };
+
+  function makeSheet(name, rows) {
+    const cells = rows.map(row => row.slice());
+    const formulas = {};
+    let maxRows = world.maxRows;
+    const lastRow = () => {
+      for (let r = cells.length; r > 0; r--) {
+        if ((cells[r - 1] || []).some(cell => cell !== "" && cell != null)) return r;
+      }
+      return 0;
+    };
+    const lastColumn = () => cells.reduce((widest, row) => Math.max(widest, row.length), 0);
+    const read = (r, c) => {
+      const cell = cells[r - 1] && cells[r - 1][c - 1];
+      return cell == null ? "" : sheetCellValue(cell);
+    };
+    const write = (r, c, value) => {
+      if (r > maxRows) throw new Error("range is outside the sheet");
+      while (cells.length < r) cells.push([]);
+      while (cells[r - 1].length < c) cells[r - 1].push("");
+      cells[r - 1][c - 1] = value;
+    };
+    const sh = {
+      cells, formulas,
+      getName: () => name,
+      setName(next) {
+        if (world.failOn.setName && next.startsWith(world.failOn.setName)) {
+          throw new Error("rename failed");
+        }
+        world.tabs.delete(name);
+        name = next;
+        world.tabs.set(name, sh);
+        return sh;
+      },
+      copyTo() {
+        events.push("copy " + name);
+        const copied = cells.map(row => row.slice());
+        if (world.failOn.truncateCopy === name) copied.pop();
+        const copy = makeSheet("Copy of " + name, copied);
+        world.tabs.set("Copy of " + name, copy);
+        return copy;
+      },
+      getLastRow: lastRow,
+      getLastColumn: lastColumn,
+      getMaxRows: () => maxRows,
+      insertRowsAfter(_, count) { maxRows += count; },
+      getMaxColumns: () => 100,
+      appendRow(row) {
+        const at = lastRow() + 1;
+        row.forEach((cell, index) => write(at, index + 1, cell));
+      },
+      getDataRange: () => sh.getRange(1, 1, Math.max(lastRow(), 1), Math.max(lastColumn(), 1)),
+      getRange(a, b, height, width) {
+        let row = a, column = b;
+        height = height || 1;
+        width = width || 1;
+        if (typeof a === "string") {
+          const ref = /^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/.exec(a);
+          row = Number(ref[2]);
+          column = columnNumber(ref[1]);
+          if (ref[3]) {
+            height = Number(ref[4]) - row + 1;
+            width = columnNumber(ref[3]) - column + 1;
+          }
+        }
+        const grid = pick => Array.from({ length: height }, (_, r) =>
+          Array.from({ length: width }, (_, c) => pick(row + r, column + c)));
+        const range = {
+          getValues: () => grid(read),
+          getValue: () => read(row, column),
+          getFormulas: () => grid((r, c) => formulas[r + "," + c] || ""),
+          getDisplayValues: () => grid((r, c) => String(read(r, c))),
+          setFormula(formula) {
+            formulas[row + "," + column] = formula;
+            return range;
+          },
+          setValue(value) {
+            events.push("set " + name + " " + read(row, 1));
+            write(row, column, value);
+            return range;
+          },
+          setValues(values) {
+            values.forEach((line, r) => line.forEach((cell, c) => write(row + r, column + c, cell)));
+            return range;
+          },
+          clearContent() {
+            if (world.failOn.clear === name) throw new Error("clear failed");
+            events.push("clear " + name);
+            grid((r, c) => {
+              if (cells[r - 1] && c <= cells[r - 1].length) cells[r - 1][c - 1] = "";
+              delete formulas[r + "," + c];
+            });
+            return range;
+          }
+        };
+        ["setBackground", "setFontWeight", "setFontColor", "setFontSize", "setNumberFormat"]
+          .forEach(method => { range[method] = () => range; });
+        return range;
+      }
+    };
+    ["setColumnWidth", "setColumnWidths", "setFrozenColumns", "setTabColor", "insertColumnsAfter",
+      "setConditionalFormatRules"].forEach(method => { sh[method] = () => {}; });
+    return sh;
+  }
+
+  Object.keys(tabs).forEach(name => world.tabs.set(name, makeSheet(name, tabs[name])));
+  const spreadsheet = {
+    getSheetByName: name => world.tabs.get(name) || null,
+    insertSheet(name) {
+      const sh = makeSheet(name, []);
+      world.tabs.set(name, sh);
+      return sh;
+    },
+    deleteSheet(sh) { world.tabs.delete(sh.getName()); },
+    getSpreadsheetTimeZone: () => "America/New_York"
+  };
+  const rule = new Proxy({}, { get: (_, key) => key === "build" ? () => ({}) : () => rule });
+  const ui = {
+    Button: { OK: "OK", CANCEL: "CANCEL" },
+    ButtonSet: { OK_CANCEL: "OK_CANCEL" },
+    alert(text) {
+      assert.strictEqual(world.held, false, "a dialog drops the script lock");
+      alerts.push(text);
+    },
+    prompt() {
+      assert.strictEqual(world.held, false, "a dialog drops the script lock");
+      world.prompts++;
+      return {
+        getSelectedButton: () => world.answer.button,
+        getResponseText: () => world.answer.text
+      };
+    }
+  };
+  const log = (...args) => logs.push(args.join(" "));
+  world.context = vm.createContext({
+    console: { log, warn: log, error: log },
+    ContentService: context.ContentService,
+    CacheService: context.CacheService,
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => spreadsheet,
+      getUi: () => ui,
+      flush() {},
+      newConditionalFormatRule: () => rule
+    },
+    LockService: {
+      getScriptLock: () => ({
+        tryLock() {
+          if (world.lockBusy) return false;
+          world.held = true;
+          return true;
+        },
+        hasLock: () => world.held,
+        releaseLock() { world.held = false; }
+      })
+    },
+    Utilities: {
+      getUuid: () => "00000000-0000-4000-8000-" + String(++world.uuid).padStart(12, "0"),
+      parseDate: context.Utilities.parseDate,
+      formatDate: () => "2026-01-20 12.00.00",
+      sleep(ms) {
+        events.push("sleep");
+        world.sleep = { ms, held: world.held };
+        world.onSleep();
+      }
+    }
+  });
+  vm.runInContext(code, world.context);
+  world.context.setupLeaderboard(
+    world.tabs.get("Leaderboard") || spreadsheet.insertSheet("Leaderboard"));
+  events.length = 0;
+  world.rows = name => world.tabs.get(name).getDataRange().getValues();
+  world.config = key => world.rows("Config").filter(row => row[0] === key).map(row => row[1]);
+  world.names = () => Array.from(world.tabs.keys()).sort();
+  world.snapshot = () => JSON.stringify(Array.from(world.tabs.keys()).sort()
+    .filter(name => name !== "Validation").map(name => [name, world.rows(name)]));
+  return world;
+}
+
+const PLAYER_TOKEN = "player-secret-0123456789";
+const ADMIN_TOKEN = "admin-secret-0123456789";
+const claimedOn = new Date("2026-01-10T15:00:00Z");
+
+function eventTabs() {
+  return {
+    Items: [
+      sheets.Items[0].slice(),
+      ["whip", "Whip", 4151, "Abyssal whip", 3, 1, ""],
+      ["dye", "Any two dyes", 26807, "Green dye", 5, 2, ""],
+      ["dye", "Any two dyes", 26809, "Blue dye", 5, 2, ""],
+      ["dye", "Any two dyes", 26811, "Red dye", 5, 2, ""]
+    ],
+    Teams: [["rsn", "team"], ["Jake", "Team One"], ["Sam", "Team One"], ["Alex", "Team Two"]],
+    Claims: [
+      sheets.Claims[0].slice(),
+      ["Team One", "whip", "Whip", 4151, "Abyssal whip", "Jake", claimedOn, "claim-a", "'=x", 1, true],
+      ["Team One", "dye", "Any two dyes", 26807, "Green dye", "Sam", claimedOn, "claim-b", "", 1, false]
+    ],
+    Audit: [sheets.Audit[0].slice(), [claimedOn, "jake", 4151, "claimed", "", "{}", "whip"]],
+    Attempts: [
+      sheets.Attempts[0].slice(),
+      ["claim-c", "jake", "Team One", 4151, "duplicate", "whip", "Whip", "Abyssal whip", true, claimedOn]
+    ],
+    Config: [
+      ["key", "value"], ["token", PLAYER_TOKEN], ["admin_token", ADMIN_TOKEN],
+      ["event_start", "2026-01-10 10:00"], ["event_end", "2999-01-10 10:00"]
+    ]
+  };
+}
+
+function worldWith(change) {
+  const tabs = eventTabs();
+  if (change) change(tabs);
+  return organizerWorld(tabs);
+}
+
+function findingsFor(change) {
+  const world = worldWith(change);
+  return Array.from(world.context.collectEventFindings(new Date()));
+}
+
+const healthy = worldWith();
+const healthyBefore = healthy.snapshot();
+healthy.context.validateEvent();
+assert.strictEqual(healthy.rows("Validation")[1][0], "READY: no problems found");
+assert(healthy.alerts[0].startsWith("READY: no problems found"));
+assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no event tab");
+
+// Every category, each located. "row" is the row an organizer has to open.
+[
+  ["missing tab", t => delete t.Teams, "ERROR", "Teams", "", ""],
+  ["missing optional tab", t => delete t.Attempts, "WARNING", "Attempts", "", ""],
+  ["missing column", t => { t.Items[0][5] = ""; }, "ERROR", "Items", 1, "required_count"],
+  ["retired column left among the live ones",
+    t => t.Claims.forEach(row => row.splice(9, 0, "")), "ERROR", "Claims", 1, "progress_after"],
+  ["reordered Teams", t => t.Teams.forEach(row => row.reverse()), "WARNING", "Teams", 1, "rsn"],
+  ["blank tile_id", t => { t.Items[1][0] = ""; t.Claims.splice(1, 1); },
+    "ERROR", "Items", 2, "tile_id"],
+  ["blank tile_name", t => { t.Items[1][1] = ""; }, "ERROR", "Items", 2, "tile_name"],
+  ["blank item_name", t => { t.Items[1][3] = ""; }, "ERROR", "Items", 2, "item_name"],
+  ["malformed item id", t => { t.Items[4][2] = "26811x"; }, "ERROR", "Items", 5, "item_id"],
+  ["duplicate item id", t => t.Items.push(["w2", "W2", 4151, "Whip", 1, 1, ""]),
+    "ERROR", "Items", 6, "item_id"],
+  ["bad points", t => { t.Items[1][4] = "three"; }, "ERROR", "Items", 2, "points"],
+  ["negative points", t => { t.Items[1][4] = -1; }, "WARNING", "Items", 2, "points"],
+  ["bad threshold", t => { t.Items[1][5] = 0; }, "ERROR", "Items", 2, "required_count"],
+  ["inconsistent name", t => { t.Items[4][1] = "Dyes"; }, "ERROR", "Items", 5, "tile_name"],
+  ["inconsistent points", t => { t.Items[4][4] = 6; }, "ERROR", "Items", 5, "points"],
+  ["inconsistent threshold", t => { t.Items[4][5] = 3; }, "ERROR", "Items", 5, "required_count"],
+  ["unreachable threshold", t => { t.Items[1][5] = 2; }, "ERROR", "Items", 2, "required_count"],
+  ["empty board", t => { t.Items.splice(1); t.Claims.splice(1); }, "ERROR", "Items", "", ""],
+  ["duplicate player", t => t.Teams.push(["JAKE_", "Team One"]), "ERROR", "Teams", 5, "rsn"],
+  ["player without team", t => t.Teams.push(["Pat", ""]), "ERROR", "Teams", 5, "team"],
+  ["team without player", t => t.Teams.push(["", "Team One"]), "ERROR", "Teams", 5, "rsn"],
+  ["team variant by case", t => t.Teams.push(["Pat", "team one"]), "WARNING", "Teams", 5, "team"],
+  ["team variant by whitespace", t => t.Teams.push(["Pat", "Team One "]),
+    "WARNING", "Teams", 5, "team"],
+  ["claim for unknown tile", t => { t.Claims[1][1] = "gone"; }, "ERROR", "Claims", 2, "tile_id"],
+  ["claim for unlisted item", t => { t.Claims[1][3] = 995; }, "ERROR", "Claims", 2, "item_id"],
+  ["claim for unknown team", t => { t.Claims[1][0] = "Team Zero"; },
+    "WARNING", "Claims", 2, "team"],
+  ["duplicate contribution", t => t.Claims.push(t.Claims[1].slice(0, 7).concat("d", "", 1, true)),
+    "ERROR", "Claims", 4, "item_id"],
+  ["duplicate claim id", t => { t.Claims[2][7] = "claim-a"; }, "ERROR", "Claims", 3, "claim_id"],
+  ["incomplete claim", t => { t.Claims[2][0] = ""; }, "WARNING", "Claims", 3, ""],
+  ["bad claim date", t => { t.Claims[1][6] = "tuesday"; }, "ERROR", "Claims", 2, "claimed_at"],
+  ["missing token", t => { t.Config[1][1] = ""; }, "ERROR", "Config", 2, "token"],
+  ["missing admin token", t => t.Config.splice(2, 1), "ERROR", "Config", "", "admin_token"],
+  ["padded token", t => { t.Config[1][1] += " "; }, "ERROR", "Config", 2, "token"],
+  ["numeric token", t => { t.Config[2][1] = 1234567890123456; },
+    "ERROR", "Config", 3, "admin_token"],
+  ["short token", t => { t.Config[1][1] = "bingo"; }, "WARNING", "Config", 2, "token"],
+  ["shared token", t => { t.Config[2][1] = PLAYER_TOKEN; }, "ERROR", "Config", 3, "admin_token"],
+  ["duplicate key", t => t.Config.push(["token", "another-secret-0123456789"]),
+    "WARNING", "Config", 6, "token"],
+  ["unreadable start", t => { t.Config[3][1] = "01/10/2026"; },
+    "ERROR", "Config", 4, "event_start"],
+  ["reversed window", t => { t.Config[4][1] = "2026-01-09 10:00"; },
+    "ERROR", "Config", 5, "event_end"],
+  ["finished event", t => { t.Config[4][1] = "2026-01-11 10:00"; },
+    "WARNING", "Config", 5, "event_end"],
+  ["retired webhook", t => t.Config.push(["discord_webhook", "https://discord.invalid/hook"]),
+    "WARNING", "Config", 6, "discord_webhook"],
+  ["retired announce flag", t => t.Config.push(["announce_from_backend", true]),
+    "WARNING", "Config", 6, "announce_from_backend"]
+].forEach(([label, change, severity, sheetName, row, field]) => {
+  const found = findingsFor(change);
+  assert.deepStrictEqual(
+    found.map(f => [f.severity, f.sheet, f.row, f.field]),
+    [[severity, sheetName, row, field]],
+    label + ": " + JSON.stringify(found)
+  );
+  assert(found[0].problem && found[0].fix, label + " says what is wrong and how to fix it");
+});
+
+// A blank points or required_count is a documented default, not a mistake.
+assert.strictEqual(findingsFor(t => { t.Items[1][4] = ""; t.Items[1][5] = ""; }).length, 0);
+
+// One run reports problems across every tab, and none of the secrets on them.
+const broken = worldWith(t => {
+  t.Items[1][4] = "three";
+  t.Teams.push(["Pat", ""]);
+  t.Claims[1][3] = 995;
+  t.Claims[2][7] = "claim-a";
+  t.Config[1][1] = PLAYER_TOKEN + " ";
+  t.Config[3][1] = "not a date " + ADMIN_TOKEN;
+  t.Config.push(["discord_webhook", "https://discord.invalid/hook"]);
+});
+broken.context.validateEvent();
+const brokenReport = broken.rows("Validation");
+assert.strictEqual(brokenReport[1][0], "NOT READY: 6 error(s), 1 warning(s)");
+assert.deepStrictEqual(Array.from(new Set(brokenReport.slice(4).map(row => row[1]))),
+  ["Items", "Teams", "Claims", "Config"]);
+[PLAYER_TOKEN, ADMIN_TOKEN, "discord.invalid", "claim-a"].forEach(secret => {
+  assert(!JSON.stringify([brokenReport, broken.alerts, broken.logs]).includes(secret),
+    "the report must not repeat " + secret);
+});
+
+// A shorter report leaves nothing behind from a longer one.
+broken.tabs.get("Items").cells[1][4] = 3;
+broken.context.validateEvent();
+assert.strictEqual(broken.rows("Validation").length, brokenReport.length - 1);
+
+// More findings than the tab has rows still fit.
+const crowded = worldWith(t => {
+  for (let i = 0; i < 1100; i++) t.Teams.push(["Player " + i, ""]);
+});
+crowded.context.validateEvent();
+assert.strictEqual(crowded.rows("Validation").length, 1104);
+
+// An organizer's own Validation tab is not ours to overwrite.
+const taken = worldWith(t => { t.Validation = [["my notes"]]; });
+assert.throws(() => taken.context.validateEvent(), /holds something else/);
+assert.deepStrictEqual(taken.rows("Validation"), [["my notes"]]);
+
+// If the request path rejects something the report has no check for, it is still not ready.
+const drifted = worldWith();
+drifted.context.readTiles = () => { throw new Error("a newer rule"); };
+const driftedFindings = drifted.context.collectEventFindings(new Date());
+assert(driftedFindings.some(f => f.severity === "ERROR" && f.problem.includes("a newer rule")));
+
+// Leaderboard readiness.
+const derived = worldWith();
+assert.deepStrictEqual(
+  Array.from(derived.context.LEADERBOARD_FORMULA_CELLS).sort(),
+  Object.keys(leaderboardFormulas).sort(),
+  "every formula setupLeaderboard writes is checked"
+);
+delete derived.tabs.get("Leaderboard").formulas["5,2"];
+derived.tabs.get("Leaderboard").cells[25] = ["#REF!"];
+assert.deepStrictEqual(
+  Array.from(derived.context.collectEventFindings(new Date())).map(f => f.field), ["B5", "A26"]);
+derived.tabs.delete("Leaderboard");
+assert.strictEqual(derived.context.collectEventFindings(new Date())[0].sheet, "Leaderboard");
+assert(findingsFor(t => {
+  for (let i = 0; i < 20; i++) t.Teams.push(["Player " + i, "Squad " + i]);
+})[0].problem.includes("room for 20 teams"));
+
+// Starting a new event: history is archived, the live tabs are emptied, both tokens change.
+const history = ["Claims", "Attempts", "Audit"];
+const fresh = worldWith(t => t.Config.push(["token", "stale-duplicate-token-123"]));
+const historyBefore = history.map(name => fresh.rows(name));
+const itemsAndTeams = JSON.stringify([fresh.rows("Items"), fresh.rows("Teams")]);
+fresh.onSleep = () => {
+  assert.strictEqual(fresh.rows("Claims").length, 3, "nothing is cleared before the wait");
+  assert(!fresh.config("token").includes(PLAYER_TOKEN), "the old token is dead before the wait");
+};
+fresh.context.startNewEvent();
+history.forEach((name, index) => {
+  assert.deepStrictEqual(fresh.rows(name + " 2026-01-20 12.00.00"), historyBefore[index]);
+  assert.strictEqual(fresh.tabs.get(name).getLastRow(), 1, name + " keeps only its header");
+  assert.deepStrictEqual(fresh.rows(name)[0], historyBefore[index][0]);
+});
+assert.strictEqual(JSON.stringify([fresh.rows("Items"), fresh.rows("Teams")]), itemsAndTeams);
+assert.strictEqual(fresh.sleep.held, true, "the lock is held through the wait");
+assert(fresh.sleep.ms > fresh.context.LOCK_TIMEOUT_MS,
+  "a claim that checked the old token must give up on the lock before the reset releases it");
+assert.strictEqual(fresh.held, false, "the lock is released");
+const newTokens = fresh.config("token").concat(fresh.config("admin_token"));
+assert.strictEqual(newTokens.length, 3);
+assert.strictEqual(newTokens[0], newTokens[1], "a duplicate row cannot keep an old token");
+assert.notStrictEqual(newTokens[0], newTokens[2], "players do not receive the admin token");
+assert.notStrictEqual(newTokens[2], ADMIN_TOKEN, "the old admin token stops working");
+[PLAYER_TOKEN, ADMIN_TOKEN, "stale-duplicate-token-123"].concat(newTokens).forEach(token => {
+  assert(!JSON.stringify([fresh.logs, fresh.alerts]).includes(token), "tokens are never shown");
+});
+assert.deepStrictEqual([fresh.config("event_start"), fresh.config("event_end")], [[""], [""]]);
+Object.keys(leaderboardFormulas).forEach(cell => {
+  assert.strictEqual(fresh.tabs.get("Leaderboard").getRange(cell).getFormulas()[0][0],
+    leaderboardFormulas[cell], cell + " is refreshed");
+});
+
+// The emptied sheet takes a claim with the new token, on row 2, and refuses the old one.
+const claimWith = token => output(fresh.context.handleClaim({
+  token, rsn: "Jake", itemId: 4151, itemName: "Abyssal whip", claimId: "claim-a"
+}));
+assert.strictEqual(claimWith(PLAYER_TOKEN).error, "bad_token");
+const firstClaim = claimWith(newTokens[0]);
+assert.strictEqual(firstClaim.status, "claimed");
+assert(!firstClaim.replay, "an old claim id does not replay into the new event");
+assert.strictEqual(fresh.rows("Claims").length, 2);
+
+// Running it on an already empty sheet makes no archive tabs.
+const twice = worldWith(t => history.forEach(name => t[name].splice(1)));
+const twiceNames = twice.names();
+twice.context.startNewEvent();
+assert.deepStrictEqual(twice.names(), twiceNames);
+assert(twice.alerts[0].includes("no history to archive"));
+
+function assertUntouched(label, prepare, change) {
+  const world = worldWith(change);
+  prepare(world);
+  const before = world.snapshot();
+  let failure = null;
+  try {
+    world.context.startNewEvent();
+  } catch (err) {
+    failure = err;
+  }
+  assert.strictEqual(world.snapshot(), before, label + " leaves the event exactly as it was");
+  assert.strictEqual(world.held, false, label + " releases the lock");
+  return { world, failure };
+}
+
+[
+  ["cancelling", { button: "CANCEL", text: "NEW EVENT" }],
+  ["the wrong phrase", { button: "OK", text: "yes" }]
+].forEach(([label, answer]) => {
+  const { world, failure } = assertUntouched(label, w => { w.answer = answer; });
+  assert.strictEqual(failure, null);
+  assert.deepStrictEqual(world.alerts, ["Nothing was changed."]);
+});
+assert(/script lock/.test(
+  assertUntouched("a busy lock", w => { w.lockBusy = true; }).failure.message));
+assert(/Nothing was changed.*progress_after/.test(assertUntouched("a damaged schema", () => {},
+  t => t.Claims.forEach(row => row.splice(9, 0, ""))).failure.message));
+assert(/Archiving failed/.test(assertUntouched("a failed rename",
+  w => { w.failOn.setName = "Audit"; }).failure.message));
+assert(/does not match/.test(assertUntouched("an incomplete copy",
+  w => { w.failOn.truncateCopy = "Attempts"; }).failure.message));
+
+// A hand edit during the wait is not in the archive, so it must stop the clear.
+const edited = worldWith();
+edited.onSleep = () => { edited.tabs.get("Claims").cells[1][5] = "Sam"; };
+assert.throws(() => edited.context.startNewEvent(), /did not finish.*Run startNewEvent\(\) again/);
+assert.strictEqual(edited.rows("Claims").length, 3, "the edited row is kept");
+
+// A failure after the tokens change names the archives, keeps the window, and can be rerun.
+const interrupted = worldWith();
+interrupted.failOn.clear = "Attempts";
+assert.throws(() => interrupted.context.startNewEvent(), /history is safe in: Claims 2026/);
+assert.strictEqual(interrupted.held, false);
+assert.deepStrictEqual(interrupted.config("event_end"), ["2999-01-10 10:00"]);
+assert(!interrupted.config("token").includes(PLAYER_TOKEN));
+
+// Neither tool is reachable from the public web app.
+const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("function handleBoard"));
+["validateEvent", "startNewEvent", "resetEventLocked"].forEach(name => {
+  assert(!publicSource.includes(name), name + " must not be dispatched by doGet or doPost");
+  const world = worldWith();
+  const before = world.snapshot();
+  world.context.doGet({ parameter: { action: name } });
+  const answer = output(world.context.doPost({ postData: { contents: JSON.stringify({
+    action: name, token: "wrong", admin_token: ADMIN_TOKEN
+  }) } }));
+  assert.strictEqual(answer.error, "bad_token");
+  assert.strictEqual(world.snapshot(), before);
+  assert.strictEqual(world.prompts, 0);
+});
 
 console.log("Apps Script grouped-tile and security tests passed");

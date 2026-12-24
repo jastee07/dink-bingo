@@ -10,7 +10,7 @@ It is a **companion** to [Dink](https://github.com/pajlads/DinkPlugin), not a fo
 both from the Plugin Hub; Dink keeps updating independently.
 
 ```
-Bingo with Dink Notifications  ──(1) POST contribution ──▶  Apps Script ──▶  Google Sheet  (source of truth)
+Bingo with Dink Notifications  ──(1) POST contribution ──▶  Apps Script ──▶  Google Sheet  (decides what counts)
             ◀─(2) progress / claimed / duplicate ─┘
             │
             └─(3) accepted progress or completion:
@@ -23,7 +23,10 @@ Bingo with Dink Notifications  ──(1) POST contribution ──▶  Apps Scrip
 The sheet is the only thing allowed to credit an item or complete a tile, so the same item
 cannot count twice no matter how many clients are running. But the *announcement* is fired
 from the client, because the backend can't take a screenshot of your game. You get central
-deduplication and proof of each accepted contribution.
+deduplication and a screenshot to check each accepted contribution against.
+
+The sheet decides what counts, but it does not verify that a drop happened. It records what
+clients report. See [what a claim proves](#what-a-claim-proves).
 
 ## Setup
 
@@ -34,8 +37,8 @@ isn't detected, and a troubleshooting table. The summary below is the short vers
 
 Follow [`backend/README.md`](backend/README.md): create a Sheet, paste
 [`backend/Code.gs`](backend/Code.gs), run `setupSheet`, fill in the `Items` and `Teams` tabs,
-and deploy as a web app. Keep the `/exec` URL and the `token`. The generated `Leaderboard`
-tab shows each team's completed count, earned points, remaining tiles, remaining points, and a
+run `validateEvent` to check them, and deploy as a web app. Keep the `/exec` URL and the
+`token`. The generated `Leaderboard` tab shows each team's completed count, earned points, remaining tiles, remaining points, and a
 tile-by-team progress matrix; it is a derived view and never decides whether a contribution
 succeeds.
 
@@ -46,8 +49,8 @@ claim eligibility. Both boundaries are inclusive, and the backend rejects out-of
 before writing to `Claims`.
 
 Keep the editable Sheet organizer-only. Players receive the `/exec` URL and event token, not
-Sheet access. The admin token and optional backend Discord webhook stay in the organizer-owned
-`Config` tab.
+Sheet access. The admin token stays in the organizer-owned `Config` tab.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 To allow public read-only access to the board, use **File → Share → Publish to web** and
 select only the `Leaderboard` tab. Share the published URL, not the spreadsheet URL. Google
@@ -59,6 +62,7 @@ Verify it with the `curl` smoke tests in that README **before** configuring the 
 setup problems are deployment permissions, and they're far easier to spot from a terminal.
 Existing sheets must follow the
 [schema and security upgrade steps](backend/README.md#upgrading-an-existing-sheet) before reuse.
+To run another event on the same Sheet, use [`startNewEvent`](backend/README.md#starting-a-new-event).
 
 ### 2. Each player
 
@@ -67,19 +71,60 @@ Existing sheets must follow the
    and a Discord webhook must be set (either Dink's *Primary Webhook URLs*, its *External
    Webhook Override*, or this plugin's own *Bingo Webhook Override*).
 3. In Bingo with Dink Notifications: paste the **Backend URL** and **Event Token**.
-4. Press **Test Dink** at the bottom of the sidebar and confirm the prompt. It posts a
+4. Press **System check** at the bottom of the sidebar. It reports every link in the chain —
+   backend, token, your name on the `Teams` tab, whether the event is open, whether Dink
+   and Loot Tracker are running, and whether a **Bingo Webhook Override** will actually be
+   used — and names a fix for anything that is wrong. It reads your setup only: no tile is
+   claimed and nothing is written to the sheet.
+5. Press **Test Dink** at the bottom of the sidebar and confirm the prompt. It posts a
    notification clearly marked as a test, claims nothing, and changes no tile. Nothing
    acknowledges a Dink message, so the plugin only reports that it handed the message over —
-   **seeing it in Discord is the verification**. If it never appears, step 2 is wrong.
+   **seeing it in Discord is the verification**. If the override is not a valid HTTPS URL,
+   the line under the button says it was not used and Dink's own webhook is what gets the
+   message. If it never appears, step 2 is wrong.
 
 The sidebar shows when the board last loaded, so a board that has quietly stopped refreshing
 does not look identical to a current one. `Updated 14:32` means it is live, `Refreshing…` that
 a fetch is running, and `Last updated 14:32 — refresh failed` that the rows are the last good
-board. An explicit refusal from the backend also stops claim detection and says so.
+board. An explicit refusal from the backend also stops claim detection and says so. A busy
+backend (`lock_timeout`) is temporary, so it keeps the board and keeps claiming.
 
 That's it — the player's RSN is matched against the `Teams` tab, so nobody has to pick their
 own team in config. The sidebar keeps the team summary and Refresh button visible while long
-tile lists scroll underneath them, with the **Test Dink** button below them.
+tile lists scroll underneath them, with the **System check** and **Test Dink** buttons below
+them.
+
+### System check
+
+Most event-day failures are configuration spread across RuneLite, this plugin, Dink, the Apps
+Script deployment, and the organizer's sheet. Until a drop lands, the only thing the sidebar
+could prove was that a board loaded — one link in that chain.
+
+**System check** replaces the board with a readiness report covering all of it. Every row is
+derived from state the plugin already holds, and the only network call it makes is the ordinary
+board fetch, so running it cannot claim a tile, change the board, or write to the sheet.
+
+| Row | What it answers |
+| --- | --- |
+| Backend URL | Whether one is set, parses, and uses HTTPS. The URL itself is never shown |
+| Backend | Whether the round trip works at all — a refusal still counts as reachable |
+| Event token | Whether the backend accepted it |
+| Backend version | Whether the deployment understands this client's requests |
+| RuneScape name | The name the backend is asked about |
+| Team | The team the `Teams` tab resolved, or that your name is not on it |
+| Event | Open or closed |
+| Board | How much of it is left, and whether it is still live |
+| Claim detection | Whether drops are being submitted |
+| Dink | Installed and switched on, with a pointer to its *External Plugin Notifications* setting |
+| Loot Tracker | Installed and switched on — without it, chest and casket drops are not seen |
+
+Each row is `ready`, `warning`, `problem`, or not checked, and every warning and problem says
+what to do about it. A check that could not run reads as *not checked* and never as one that
+passed. Nothing in the report is proof that Discord received anything — only a message
+arriving in the channel is, which is what **Test Dink** below it is for.
+
+The headline rides on the button itself, so `System check — 1 problem` is visible from the
+board without opening anything.
 
 ### Finding a tile on a long board
 
@@ -121,7 +166,7 @@ drop. It is rate limited to one test every 30 seconds.
 
 | Setting | Default | Notes |
 | --- | --- | --- |
-| Backend URL | *(blank)* | The HTTPS Apps Script `/exec` URL. **No requests are made until this is set.** |
+| Backend URL | *(blank)* | The HTTPS Apps Script `/exec` URL. **No requests are made until this is set.** Setting it asks for confirmation, because your IP address, RSN, event token, and received items are sent to that server. |
 | Event Token | *(blank)* | The `token` from the sheet's `Config` tab |
 | Refresh Interval | 5 min | How often the board is re-fetched so teammates' claims appear |
 | Board View | Named Tiles | Swap between logical tile names and every possible item still eligible for unfinished tiles |
@@ -131,13 +176,14 @@ drop. It is rate limited to one test every 30 seconds.
 | Send Screenshot | on | Asks Dink to attach proof; Dink's own *Send Image* policy can still override |
 | Show Verification Overlay | off | Keeps the current local date, time, time zone, and bingo code visible in the game view |
 | Bingo Verification Code | *(blank)* | Organizer-provided code displayed in the overlay; update it for each bingo |
-| Bingo Webhook Override | *(blank)* | Send claims to a specific Discord webhook instead of Dink's default |
+| Bingo Webhook Override | *(blank)* | Send claims to a specific Discord webhook instead of Dink's default. A value that is not HTTPS is ignored, and **System check** says so. Setting it asks for confirmation, because screenshots and your RSN are sent to that Discord URL via Dink. |
 | Progress Message | see config | Used for every distinct item accepted before completion |
 | Completion Message | see config | Used when a contribution reaches the tile threshold |
 | Message tokens | — | `%USERNAME%`, `%ITEM%`, `%TILE%`, `%TEAM%`, `%PROGRESS%`, `%REQUIRED%`, `%REMAINING%`, `%SOURCE%` |
 | Game Chat Confirmation | on | Prints the claim result in game so you know it registered |
 
-The sidebar's **Test Dink** button is not a setting: it posts a test notification on demand,
+The sidebar's **System check** and **Test Dink** buttons are not settings: they read the setup
+and post a test notification on demand,
 using **Send Screenshot** and **Bingo Webhook Override** exactly as a real claim would.
 
 ### Screenshot verification overlay
@@ -147,6 +193,9 @@ Code** before the event. The overlay remains visible in the game view and shows 
 current local date, time, time zone, and event code, so Dink includes them in screenshots.
 Change the code whenever the organizer starts a new bingo. A blank code is shown as
 `Not configured` rather than being silently omitted.
+
+The overlay is a coordination aid and is not tamper-proof: the code comes from the player's own
+settings and the time from their own computer.
 
 ## How detection works
 
@@ -233,14 +282,69 @@ participant. The mitigations are visibility and reversibility:
 - Contributions additionally send item id/name, loot source, and a random claim id.
 - No RuneLite account hash is collected.
 - `Audit` stores only allowlisted operational fields; tokens and webhook URLs are redacted.
+- Request strings are stored as text. A loot source, claim id, item name, or RSN starting
+  with `=`, `+`, `-`, or `@` cannot run as a formula in the organizer's spreadsheet.
 - `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
-- The backend holds no webhook and makes no outbound requests; a player's Dink webhook
-  remains in their own secret RuneLite configuration.
+- The backend makes no outbound requests.
+  [Webhook storage](SECURITY.md#credential-boundaries).
+
+### What a claim proves
+
+**A `Claims` row without a matching Dink screenshot is not proof of a drop.** Anyone with the
+event token can send a claim for any rostered RSN and any item on the board, without the plugin
+and without a drop. The backend checks the token, roster, board, and event window. It has no way
+to check that the loot happened.
+
+The Dink screenshot is the evidence. If prizes or rankings matter, match each `Claims` row to its
+Discord post, and ask the player about any row that has none. A missing post is not proof of
+cheating either: Dink may be misconfigured, or the client may have closed before the post went out.
+The verification code in a screenshot helps you match it to the event, but players enter it
+themselves. A code supplied by the backend is tracked in [#50](https://github.com/jastee07/dink-bingo/issues/50).
 
 For a friendly clan event this is the right trade-off. If you need more, move the backend off
 Apps Script and issue per-player tokens.
 
 See [SECURITY.md](SECURITY.md) for private vulnerability reporting and credential handling.
+
+## Plugin Hub review
+
+- **Game events.** [BingoPlugin](src/main/java/dinkbingo/BingoPlugin.java) handles RuneLite
+  loot and collection-log events that have already occurred. [BingoDetector](src/main/java/dinkbingo/BingoDetector.java)
+  canonicalizes item IDs, matches them against the board, and deduplicates claims.
+- **Board and claim requests.** **Backend URL** starts blank and carries a data-sharing
+  warning. **Event Token** is a secret setting. The usual destination is the organizer's
+  Apps Script `/exec` URL. The client accepts any configured HTTPS URL and allows plain HTTP
+  on `localhost`, `127.0.0.1`, and `::1` for local development. A board POST sends the
+  `board` action, RSN, and event token. A claim POST sends RSN, event token, canonical item
+  ID, item name, loot source, and a random claim ID that stays the same on retries.
+  [Settings and warning](src/main/java/dinkbingo/BingoConfig.java) ·
+  [HTTP client](src/main/java/dinkbingo/BingoClient.java) ·
+  [Request fields](src/main/java/dinkbingo/BingoResponses.java)
+- **Dink and Discord.** Accepted `progress` and `claimed` responses produce a RuneLite
+  `PluginMessage("dink", "notify", ...)` with item, tile, team, and progress details. The
+  **Send Screenshot** setting requests an image. Dink applies its own image policy and
+  sends the webhook. Bingo passes any valid HTTPS entries from its secret webhook
+  override. With no valid override, Dink uses its own webhook selection. **Test Dink**
+  requests a test notification through the same handoff without a board request or claim.
+  [Dink payload](src/main/java/dinkbingo/BingoAnnouncer.java) ·
+  [Payload tests](src/test/java/dinkbingo/BingoAnnouncerTest.java)
+
+### Preparing a Hub update
+
+1. Read the published commit from the [Hub manifest](https://github.com/runelite/plugin-hub/blob/master/plugins/bingo-with-dink-notifications).
+   In the Hub PR, link a source comparison from that commit to the exact proposed release
+   SHA. Summarize the user-visible change and any changes to game events, outbound data,
+   the Dink handoff, or build dependencies. Identify dev and test dependency changes by scope.
+   The plugin uses [standard Hub packaging](runelite-plugin.properties).
+2. Keep the candidate focused. If an HTTP fix can ship with its prerequisites and the
+   deployed Apps Script, leave unrelated UI changes for a later update. If the candidate
+   also changes Apps Script, list the tested plugin SHA and Apps Script version, plus the
+   deployment order. Check the installed plugin against the new script and the candidate
+   plugin against the current script if either mixed pairing can occur during rollout.
+3. Link CI for the candidate SHA and record manual results separately. For a Dink handoff
+   change, use a reversible tile and a test webhook to check the Sheet claim and its
+   Discord screenshot. Report any outstanding live checks. [RuneLite review guidance](https://github.com/runelite/runelite/wiki/Plugin-Hub-Review) ·
+   [Plugin Hub update instructions](https://github.com/runelite/plugin-hub#updating-a-plugin)
 
 ## License
 

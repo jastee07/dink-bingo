@@ -13,6 +13,8 @@
  *   POST {token, rsn, itemId, itemName, source, claimId}
  *
  * Run `setupSheet()` once from the editor to create the tabs.
+ * `validateEvent()` checks the configuration and `startNewEvent()` archives a finished event;
+ * both run from the editor only.
  */
 
 var SHEET_ITEMS = 'Items';
@@ -22,6 +24,27 @@ var SHEET_AUDIT = 'Audit';
 var SHEET_CONFIG = 'Config';
 var SHEET_ATTEMPTS = 'Attempts';
 var SHEET_LEADERBOARD = 'Leaderboard';
+
+// The header row of every tab this script owns, in column order. setupSheet creates them from
+// here and upgradeGroupedTiles adds Attempts from here, so a column cannot be added to a tab
+// for new sheets and forgotten for upgraded ones.
+var SHEET_HEADERS = {};
+SHEET_HEADERS[SHEET_ITEMS] = [
+  'tile_id', 'tile_name', 'item_id', 'item_name', 'points', 'required_count', 'notes'
+];
+SHEET_HEADERS[SHEET_TEAMS] = ['rsn', 'team'];
+SHEET_HEADERS[SHEET_CLAIMS] = [
+  'team', 'tile_id', 'tile_name', 'item_id', 'item_name', 'rsn', 'claimed_at', 'claim_id',
+  'source', 'progress_after', 'completed_tile'
+];
+SHEET_HEADERS[SHEET_AUDIT] = [
+  'ts', 'rsn', 'item_id', 'result', 'notes', 'raw_payload', 'tile_id'
+];
+SHEET_HEADERS[SHEET_ATTEMPTS] = [
+  'claim_id', 'rsn', 'team', 'item_id', 'status', 'tile_id', 'tile_name', 'item_name',
+  'complete', 'recorded_at'
+];
+SHEET_HEADERS[SHEET_CONFIG] = ['key', 'value'];
 
 // Stay below the RuneLite HTTP client's read timeout so callers can receive retryable=true.
 var LOCK_TIMEOUT_MS = 5000;
@@ -218,12 +241,11 @@ function handleClaim(body) {
       }
     }
 
+    // Every rejection below goes through rejectClaim: each one must write an Audit row and a
+    // ledger row before it answers, or a retry of the same claimId is re-evaluated against
+    // whatever the state has become and can return a different outcome. See readAttempts.
     if (!eventOpen(cfg)) {
-      auditLocked(rsn, itemId, 'event_closed', body, '');
-      recordAttempt(attempts, body.claimId, {
-        rsn: rsn, itemId: itemId, status: 'event_closed'
-      });
-      return json({ status: 'event_closed' });
+      return rejectClaim(attempts, body, { status: 'event_closed', rsn: rsn, itemId: itemId });
     }
 
     // Past the replay check, so an ambiguous Teams tab can now fail visibly without stranding
@@ -231,52 +253,37 @@ function handleClaim(body) {
     var member = rosterMember(requireRoster(roster), rsn);
     var team = member ? member.team : null;
     if (!team) {
-      auditLocked(rsn, itemId, 'not_on_team', body, '');
-      recordAttempt(attempts, body.claimId, {
-        rsn: rsn, itemId: itemId, status: 'not_on_team'
-      });
-      return json({ status: 'not_on_team' });
+      return rejectClaim(attempts, body, { status: 'not_on_team', rsn: rsn, itemId: itemId });
     }
 
     var tile = catalog.byItemId[itemId];
     if (!tile) {
-      auditLocked(rsn, itemId, 'not_on_board', body, '');
-      recordAttempt(attempts, body.claimId, {
-        rsn: rsn, team: team, itemId: itemId, status: 'not_on_board',
-        itemName: body.itemName
+      return rejectClaim(attempts, body, {
+        status: 'not_on_board', rsn: rsn, team: team, itemId: itemId, itemName: body.itemName
       });
-      return json({ status: 'not_on_board' });
     }
     body.tileId = tile.id;
     var item = findOption(tile, itemId);
 
     var state = getClaimState(claims, team, tile.id);
     if (tileComplete(tile, state)) {
-      var completion = state.contributions[tile.required - 1];
-      auditLocked(rsn, itemId, 'duplicate', body, 'tile already complete');
-      var completedDuplicate = claimResult(
-        'duplicate', false, team, tile, completion, state, claims, catalog
-      );
-      completedDuplicate.duplicateReason = 'tile_complete';
-      recordAttempt(attempts, body.claimId, {
-        rsn: rsn, team: team, itemId: itemId, status: 'duplicate',
-        tileId: tile.id, tileName: tile.name, itemName: item.name, complete: true
+      return rejectClaim(attempts, body, {
+        status: 'duplicate', rsn: rsn, team: team, itemId: itemId,
+        tileId: tile.id, tileName: tile.name, itemName: item.name, complete: true,
+        notes: 'tile already complete',
+        response: duplicateResult('tile_complete', team, tile,
+          state.contributions[tile.required - 1], state, claims, catalog)
       });
-      return json(completedDuplicate);
     }
 
     var existing = state.byItemId[itemId];
     if (existing) {
-      auditLocked(rsn, itemId, 'duplicate', body, 'item already contributed by ' + existing.rsn);
-      var itemDuplicate = claimResult(
-        'duplicate', false, team, tile, existing, state, claims, catalog
-      );
-      itemDuplicate.duplicateReason = 'item_recorded';
-      recordAttempt(attempts, body.claimId, {
-        rsn: rsn, team: team, itemId: itemId, status: 'duplicate',
-        tileId: tile.id, tileName: tile.name, itemName: item.name, complete: false
+      return rejectClaim(attempts, body, {
+        status: 'duplicate', rsn: rsn, team: team, itemId: itemId,
+        tileId: tile.id, tileName: tile.name, itemName: item.name, complete: false,
+        notes: 'item already contributed by ' + existing.rsn,
+        response: duplicateResult('item_recorded', team, tile, existing, state, claims, catalog)
       });
-      return json(itemDuplicate);
     }
 
     var now = new Date();
@@ -298,7 +305,7 @@ function handleClaim(body) {
       progressAfter: progress,
       completedTile: complete
     };
-    sheet(SHEET_CLAIMS).appendRow([
+    appendSheetRow(sheet(SHEET_CLAIMS), [
       contribution.team,
       contribution.tileId,
       contribution.tileName,
@@ -358,7 +365,7 @@ function handleUnclaim(params) {
 
   try {
     var sh = sheet(SHEET_CLAIMS);
-    var values = sh.getDataRange().getValues();
+    var values = textValues(sh.getDataRange().getValues());
     var columns = requireColumns(values[0], SHEET_CLAIMS, ['team', 'tile_id', 'item_id']);
     var removed = 0;
     for (var r = values.length - 1; r >= 1; r--) {
@@ -412,6 +419,97 @@ function sheet(name) {
   var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
   if (!sh) throw new Error('missing sheet tab: ' + name);
   return sh;
+}
+
+// Sheets evaluates a cell whose first character is one of these.
+var FORMULA_PREFIX = '=+-@';
+
+/**
+ * Append a row with caller-controlled strings stored as text.
+ *
+ * A participant who knows the event token can send source, claimId, itemName, or rsn
+ * starting with =, +, -, or @. appendRow would store that as a formula in the organizer's
+ * spreadsheet, which also holds admin_token. A leading apostrophe is Sheets' text marker:
+ * the cell is not evaluated, and getValues() returns the original characters, so a claim id
+ * still matches on replay. Dates, numbers, and booleans are left alone so timestamps and
+ * progress stay typed. Legitimate text such as an NPC name or "Collection log" is unchanged.
+ *
+ * Claims, Attempts, and Audit all append through here. That is the only write of a
+ * participant-controlled cell.
+ */
+function appendSheetRow(sh, values) {
+  var row = [];
+  for (var i = 0; i < values.length; i++) row.push(sheetText(values[i]));
+  sh.appendRow(row);
+}
+
+function sheetText(value) {
+  if (typeof value !== 'string' || value.length === 0) return value;
+  if (FORMULA_PREFIX.indexOf(value.charAt(0)) !== -1) return "'" + value;
+  return value;
+}
+
+/**
+ * Drop a leading text marker when getValues() has preserved it.
+ *
+ * Sheets normally omits the marker, so this is a no-op and the stored claim id matches the
+ * request. Stripping a marker that did come back keeps replay on the characters the client
+ * sent either way.
+ */
+function readSheetText(value) {
+  if (typeof value !== 'string' || value.length < 2 || value.charAt(0) !== "'") return value;
+  if (FORMULA_PREFIX.indexOf(value.charAt(1)) === -1) return value;
+  return value.substring(1);
+}
+
+function textValues(values) {
+  var out = [];
+  for (var r = 0; r < values.length; r++) {
+    var row = values[r];
+    var copy = [];
+    for (var c = 0; c < row.length; c++) copy.push(readSheetText(row[c]));
+    out.push(copy);
+  }
+  return out;
+}
+
+/**
+ * Create a tab from SHEET_HEADERS if it is missing, and give it its header row if it is empty.
+ *
+ * Deliberately never touches an existing header row: an organizer's event data is below it,
+ * and rewriting the row would silently change which column the backend reads. Column
+ * migrations belong in upgradeGroupedTiles, which backfills as it goes.
+ */
+function ensureTab(ss, name) {
+  var headers = SHEET_HEADERS[name];
+  if (!headers) throw new Error('no header definition for tab: ' + name);
+  var sh = ss.getSheetByName(name);
+  if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0) {
+    sh.appendRow(headers);
+    sh.setFrozenRows(1);
+    sh.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+  }
+  return sh;
+}
+
+/**
+ * Format a tab's tile_id column as plain text, if it has one.
+ *
+ * A tile_id is an identifier even when it reads as a number, so "007" must stay "007" rather
+ * than becoming 7 and no longer matching the Items row it names.
+ *
+ * The column is located from the header row rather than hardcoded per tab: Items, Claims, and
+ * Attempts each keep it in a different place, and a tab that predates the grouped-tile schema
+ * has no tile_id column at all -- formatting a fixed column letter would then reformat
+ * whatever else happens to be there. Does nothing for a tab without the column, which is what
+ * makes it safe to call on every tab.
+ */
+function formatTileIdColumn(sh) {
+  var headers = sh.getDataRange().getValues()[0] || [];
+  var index = headerMap(headers).tile_id;
+  if (index == null) return;
+  sh.getRange(1, index + 1, sh.getMaxRows(), 1).setNumberFormat('@');
 }
 
 function readConfig() {
@@ -508,7 +606,7 @@ function findOption(tile, itemId) {
  * rows that fail validation.
  */
 function readClaims(catalog) {
-  var values = sheet(SHEET_CLAIMS).getDataRange().getValues();
+  var values = textValues(sheet(SHEET_CLAIMS).getDataRange().getValues());
   var columns = requireColumns(values[0], SHEET_CLAIMS,
     ['team', 'tile_id', 'tile_name', 'item_id', 'item_name', 'rsn', 'claimed_at',
       'claim_id', 'source', 'progress_after', 'completed_tile']);
@@ -557,7 +655,7 @@ function readClaims(catalog) {
 function readAttempts() {
   var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_ATTEMPTS);
   if (!sh) return null;
-  var values = sh.getDataRange().getValues();
+  var values = textValues(sh.getDataRange().getValues());
   var columns = headerMap(values[0] || []);
   if (columns.claim_id == null || columns.status == null) return null;
 
@@ -591,7 +689,7 @@ function readAttempts() {
 function recordAttempt(attempts, claimId, fields) {
   if (attempts === null || !claimId || attempts[claimId]) return;
   try {
-    sheet(SHEET_ATTEMPTS).appendRow([
+    appendSheetRow(sheet(SHEET_ATTEMPTS), [
       claimId,
       fields.rsn || '',
       fields.team || '',
@@ -619,6 +717,32 @@ function recordAttempt(attempts, claimId, fields) {
     // written. The cost is that this one claim id can still drift on a later retry.
     console.error('attempt ledger write failed: ' + err);
   }
+}
+
+/**
+ * Answer a terminal rejection, recording it the two ways every rejection has to be recorded.
+ *
+ * The Audit row is the organizer's trail and the Attempts row is what makes the claim id
+ * replay the same answer. Writing one without the other is the bug this exists to prevent: an
+ * un-ledgered rejection is re-decided on the next retry against whatever Teams, Items, and the
+ * event window have become since.
+ *
+ * `fields` carries the ledger row (status, rsn, team, itemId, tileId, tileName, itemName,
+ * complete) plus two things that are not stored: `notes` for the Audit row, and `response` for
+ * a body richer than a bare status, as a duplicate's is. recordAttempt copies named fields
+ * only, so neither reaches the sheet -- but never put a token or any other Config value here.
+ */
+function rejectClaim(attempts, request, fields) {
+  auditLocked(fields.rsn, fields.itemId, fields.status, request, fields.notes || '');
+  recordAttempt(attempts, request.claimId, fields);
+  return json(fields.response || { status: fields.status });
+}
+
+/** A duplicate's response body, which says which kind of duplicate it was. */
+function duplicateResult(reason, team, tile, contribution, state, claims, catalog) {
+  var result = claimResult('duplicate', false, team, tile, contribution, state, claims, catalog);
+  result.duplicateReason = reason;
+  return result;
 }
 
 /** Rebuild the original terminal response from its ledger row. */
@@ -867,6 +991,7 @@ function noteRejectedAuth(kind) {
     if (!cache) return;
     var bucket = Math.floor(new Date().getTime() / AUTH_REJECT_BUCKET_MS);
     var key = 'auth_reject_' + kind.replace(/[^a-z]+/gi, '_') + '_' + bucket;
+    // Non-atomic get-then-put. Undercounting is acceptable (diagnostics only); do not add a lock.
     var count = parseInt(cache.get(key), 10);
     count = isNaN(count) ? 1 : count + 1;
     cache.put(key, String(count), AUTH_REJECT_TTL_SECONDS);
@@ -901,7 +1026,7 @@ function audit(rsn, itemId, result, payload, notes) {
 /** Append an audit row while the caller already holds the script lock. */
 function auditLocked(rsn, itemId, result, payload, notes) {
   try {
-    sheet(SHEET_AUDIT).appendRow([
+    appendSheetRow(sheet(SHEET_AUDIT), [
       new Date(),
       rsn || '',
       itemId == null ? '' : itemId,
@@ -1005,6 +1130,684 @@ function json(obj) {
 }
 
 // ---------------------------------------------------------------------------
+// organizer tools: event validation
+//
+// Editor-only, like everything below this point. doGet and doPost dispatch to named handlers
+// and must never reach any of it.
+// ---------------------------------------------------------------------------
+
+var SHEET_VALIDATION = 'Validation';
+var VALIDATION_TITLE = 'Bingo with Dink Notifications Event Validation';
+var FINDING_ERROR = 'ERROR';
+var FINDING_WARNING = 'WARNING';
+
+// The generated tokens are 36-character UUIDs. Anything much shorter was typed by hand.
+var MIN_TOKEN_LENGTH = 16;
+
+// Config rows that older versions read. The webhook is a live credential nothing uses.
+var RETIRED_CONFIG_KEYS = ['discord_webhook', 'announce_from_backend'];
+
+// Where setupLeaderboard puts its formulas, and the last row its team summary can spill into.
+var LEADERBOARD_FORMULA_CELLS = ['A5', 'B5', 'C5', 'D5', 'E5', 'G5', 'A26', 'E25', 'E26'];
+var LEADERBOARD_MAX_TEAMS = 20;
+
+/**
+ * Check the whole event configuration and list every problem on the Validation tab.
+ *
+ * Requests stop at the first problem they meet, so an organizer working from error responses
+ * repairs one row at a time. This reports them all in one run. It writes to the Validation tab
+ * and nowhere else: no event tab, credential, or claim changes.
+ */
+function validateEvent() {
+  var now = new Date();
+  var findings = collectEventFindings(now);
+  writeValidationReport(findings, now);
+  SpreadsheetApp.getUi().alert(validationSummary(findings) + '\n\n' +
+    (findings.length ? 'Each problem and its fix is listed on the ' + SHEET_VALIDATION + ' tab.' :
+      'Items, Teams, Claims, Config, and Leaderboard all passed.'));
+}
+
+/** Every detectable problem, in sheet order. Reads only. */
+function collectEventFindings(now) {
+  var findings = [];
+  var tables = inspectSchema(findings);
+  var catalog = tables[SHEET_ITEMS] ? inspectItems(tables[SHEET_ITEMS], findings) : null;
+  var teams = tables[SHEET_TEAMS] ? inspectTeams(tables[SHEET_TEAMS], findings) : null;
+  if (tables[SHEET_CLAIMS]) inspectClaims(tables[SHEET_CLAIMS], catalog, teams, findings);
+  if (tables[SHEET_CONFIG]) inspectConfig(tables[SHEET_CONFIG], now, findings);
+  inspectLeaderboard(teams, findings);
+
+  // The checks above restate the request path's rules so they can keep going after a failure.
+  // Before calling an event ready, ask the request path itself, so a rule added there and
+  // forgotten here cannot produce a false "ready".
+  if (!countFindings(findings, FINDING_ERROR)) {
+    confirmWithBackend(SHEET_TEAMS, findings, function() { requireRoster(readRoster()); });
+    confirmWithBackend(SHEET_CLAIMS, findings, function() { readClaims(readTiles()); });
+    confirmWithBackend(SHEET_CONFIG, findings, function() { eventOpen(readConfig(), now); });
+  }
+  return findings;
+}
+
+function confirmWithBackend(sheetName, findings, check) {
+  try {
+    check();
+  } catch (err) {
+    addFinding(findings, FINDING_ERROR, sheetName, '', '',
+      'Board and claim requests fail: ' + (err && err.message || err),
+      'Correct the problem named here, then run validateEvent() again.');
+  }
+}
+
+/**
+ * Record one problem. Never pass a Config value: the report is an ordinary tab that gets
+ * screenshotted and shared, so credentials are described only as missing or malformed.
+ */
+function addFinding(findings, severity, sheetName, row, field, problem, fix) {
+  findings.push({
+    severity: severity, sheet: sheetName, row: row, field: field, problem: problem, fix: fix
+  });
+}
+
+function countFindings(findings, severity) {
+  var n = 0;
+  for (var i = 0; i < findings.length; i++) if (findings[i].severity === severity) n++;
+  return n;
+}
+
+function validationSummary(findings) {
+  var errors = countFindings(findings, FINDING_ERROR);
+  var warnings = countFindings(findings, FINDING_WARNING);
+  if (errors) return 'NOT READY: ' + errors + ' error(s), ' + warnings + ' warning(s)';
+  if (warnings) return 'READY, with ' + warnings + ' warning(s) to review';
+  return 'READY: no problems found';
+}
+
+/**
+ * Check every tab against SHEET_HEADERS and return the ones whose columns can be read.
+ *
+ * Order matters as well as presence. Requests read columns by header but append rows by
+ * position, and the Leaderboard formulas name column letters, so a tab with every column in
+ * the wrong place reads correctly and then corrupts itself on the next write.
+ */
+function inspectSchema(findings) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var tables = {};
+  for (var name in SHEET_HEADERS) {
+    // Claims are still decided without these two; only the history and replay ledger are lost.
+    var optional = name === SHEET_AUDIT || name === SHEET_ATTEMPTS;
+    var severity = optional ? FINDING_WARNING : FINDING_ERROR;
+    var sh = ss.getSheetByName(name);
+    if (!sh) {
+      addFinding(findings, severity, name, '', '', 'The tab is missing.',
+        'Run setupSheet() to create it.');
+      continue;
+    }
+
+    var values = sh.getDataRange().getValues();
+    if (name === SHEET_CLAIMS) values = textValues(values);
+    var columns = headerMap(values[0] || []);
+    // notes is for the organizer; nothing reads it.
+    var expected = name === SHEET_ITEMS ?
+      SHEET_HEADERS[name].slice(0, -1) : SHEET_HEADERS[name];
+    var missing = expected.filter(function(header) { return columns[header] == null; });
+    for (var m = 0; m < missing.length; m++) {
+      addFinding(findings, severity, name, 1, missing[m], 'The column is missing.',
+        'Restore the header. For a sheet from an older version, run upgradeGroupedTiles().');
+    }
+    if (missing.length) continue;
+
+    var misplaced = expected.filter(function(header, index) { return columns[header] !== index; });
+    if (misplaced.length) {
+      var derivedOnly = name === SHEET_ITEMS || name === SHEET_TEAMS;
+      addFinding(findings, derivedOnly || name === SHEET_AUDIT ? FINDING_WARNING : FINDING_ERROR,
+        name, 1, misplaced[0], derivedOnly ?
+          'The columns are out of order, so the Leaderboard formulas read the wrong ones.' :
+          'The columns are out of order or have an extra column among them, so values are ' +
+          'written under the wrong headers.',
+        'Arrange the first columns as: ' + expected.join(', ') +
+          '. Move or delete anything between them.');
+    }
+    tables[name] = { sheet: sh, values: values, columns: columns };
+  }
+  return tables;
+}
+
+/** Report every Items problem. Returns the tiles that could be read, for checking Claims. */
+function inspectItems(table, findings) {
+  var values = table.values;
+  var columns = table.columns;
+  var tiles = {};
+  var order = [];
+  var itemRows = {};
+
+  for (var r = 1; r < values.length; r++) {
+    if (values[r].join('') === '') continue;
+    var row = r + 1;
+    var tileId = String(values[r][columns.tile_id] || '').trim();
+    var tileName = String(values[r][columns.tile_name] || '').trim();
+    var itemText = String(values[r][columns.item_id]).trim();
+    var itemId = /^\d+$/.test(itemText) ? parseInt(itemText, 10) : null;
+    var points = numberOrOne(values[r][columns.points]);
+    var required = numberOrOne(values[r][columns.required_count]);
+
+    if (!tileId) itemsError(findings, row, 'tile_id', 'tile_id is blank.', 'Enter a tile id.');
+    if (!tileName) {
+      itemsError(findings, row, 'tile_name', 'tile_name is blank.', 'Enter a tile name.');
+    }
+    if (!String(values[r][columns.item_name] || '').trim()) {
+      itemsError(findings, row, 'item_name', 'item_name is blank.', 'Enter the item name.');
+    }
+    if (itemId == null) {
+      itemsError(findings, row, 'item_id', 'item_id is not a whole number.',
+        'Enter the canonical OSRS item id from the wiki.');
+    } else if (itemRows[itemId]) {
+      itemsError(findings, row, 'item_id',
+        'item_id ' + itemId + ' is already listed on row ' + itemRows[itemId] + '.',
+        'Keep one row for each item id.');
+    } else {
+      itemRows[itemId] = row;
+    }
+    if (!isFinite(points)) {
+      itemsError(findings, row, 'points', 'points is not a number.',
+        'Enter a number, or leave it blank for 1.');
+    } else if (points < 0) {
+      addFinding(findings, FINDING_WARNING, SHEET_ITEMS, row, 'points', 'points is negative.',
+        'Check that this tile should subtract points.');
+    }
+    var requiredValid = isFinite(required) && Math.floor(required) === required && required >= 1;
+    if (!requiredValid) {
+      itemsError(findings, row, 'required_count',
+        'required_count is not a whole number of at least 1.',
+        'Enter how many distinct items complete the tile, or leave it blank for 1.');
+    }
+
+    if (!tileId) continue;
+    var key = tileMapKey(tileId);
+    var tile = tiles[key];
+    if (!tile) {
+      tile = tiles[key] = {
+        id: tileId, row: row, name: tileName, points: points, required: required,
+        requiredValid: requiredValid, items: {}, optionCount: 0, unreadable: false
+      };
+      order.push(tile);
+    } else {
+      // Compared field by field so a row with two mistakes is reported as two.
+      if (tileName && tile.name && tile.name !== tileName) {
+        inconsistentTile(findings, row, 'tile_name', tile);
+      }
+      if (isFinite(points) && isFinite(tile.points) && tile.points !== points) {
+        inconsistentTile(findings, row, 'points', tile);
+      }
+      if (requiredValid && tile.requiredValid && tile.required !== required) {
+        inconsistentTile(findings, row, 'required_count', tile);
+      }
+    }
+    if (itemId == null) {
+      tile.unreadable = true;
+    } else if (!tile.items[itemId]) {
+      tile.items[itemId] = true;
+      tile.optionCount++;
+    }
+  }
+
+  for (var t = 0; t < order.length; t++) {
+    // An unreadable option is already reported and may be the one that makes up the count.
+    if (order[t].requiredValid && !order[t].unreadable &&
+        order[t].required > order[t].optionCount) {
+      itemsError(findings, order[t].row, 'required_count',
+        'tile_id "' + order[t].id + '" requires ' + order[t].required + ' items but lists ' +
+        order[t].optionCount + '.', 'Lower required_count or add the missing options.');
+    }
+  }
+  if (!order.length) {
+    itemsError(findings, '', '', 'The board has no tiles.', 'Add at least one item row.');
+  }
+  return tiles;
+}
+
+function itemsError(findings, row, field, problem, fix) {
+  addFinding(findings, FINDING_ERROR, SHEET_ITEMS, row, field, problem, fix);
+}
+
+function inconsistentTile(findings, row, field, tile) {
+  itemsError(findings, row, field,
+    field + ' differs from row ' + tile.row + ', which has the same tile_id "' + tile.id + '".',
+    'Repeat the same ' + field + ' on every row of the tile, or give this row its own tile_id.');
+}
+
+/** A blank points or required_count means 1, as readTiles treats it. */
+function numberOrOne(value) {
+  return value === '' || value == null ? 1 : Number(value);
+}
+
+/** Report every Teams problem. Returns the exact team names in use. */
+function inspectTeams(table, findings) {
+  var values = table.values;
+  var columns = table.columns;
+  var playerRows = {};
+  var spellings = {};
+  var teams = { names: {}, count: 0 };
+  var players = 0;
+
+  for (var r = 1; r < values.length; r++) {
+    var row = r + 1;
+    var rsn = String(values[r][columns.rsn] || '').trim();
+    // Untrimmed: requests trim the team but the Leaderboard formulas do not.
+    var rawTeam = String(values[r][columns.team] || '');
+    var team = rawTeam.trim();
+    if (!rsn && !team) continue;
+
+    var key = normalizeRsn(rsn);
+    if (!key) {
+      addFinding(findings, FINDING_ERROR, SHEET_TEAMS, row, 'rsn',
+        rsn ? 'rsn has no usable characters.' : 'A team is assigned with no rsn.',
+        'Enter the RuneScape name, or clear the row.');
+    } else if (playerRows['$' + key]) {
+      addFinding(findings, FINDING_ERROR, SHEET_TEAMS, row, 'rsn',
+        '"' + rsn + '" is the same RuneScape name as row ' + playerRows['$' + key] +
+        '; case, _ and repeated spaces are ignored.', 'Keep one row for each player.');
+    } else {
+      playerRows['$' + key] = row;
+      players++;
+    }
+
+    if (!team) {
+      addFinding(findings, FINDING_ERROR, SHEET_TEAMS, row, 'team', 'The player has no team.',
+        'Enter a team, or clear the row.');
+      continue;
+    }
+    if (!teams.names['$' + team]) {
+      teams.names['$' + team] = true;
+      teams.count++;
+    }
+    var teamKey = '$' + team.replace(/[\s_]+/g, ' ').toLowerCase();
+    var first = spellings[teamKey];
+    if (!first) {
+      spellings[teamKey] = { raw: rawTeam, row: row };
+    } else if (first.raw !== rawTeam) {
+      addFinding(findings, FINDING_WARNING, SHEET_TEAMS, row, 'team',
+        '"' + rawTeam + '" looks like "' + first.raw + '" on row ' + first.row +
+        ' but is not identical. Team names are exact, so these can count as separate teams.',
+        'Use one spelling, with the same capitals and no extra spaces.');
+    }
+  }
+  if (!players) {
+    addFinding(findings, FINDING_ERROR, SHEET_TEAMS, '', '', 'No players are listed.',
+      'Add a row for each player.');
+  }
+  return teams;
+}
+
+/**
+ * Report every Claims problem. claim_id and source come from whoever submitted the claim, so
+ * they are located by row and never repeated.
+ */
+function inspectClaims(table, tiles, teams, findings) {
+  var values = table.values;
+  var columns = table.columns;
+  var contributionRows = {};
+  var claimIdRows = {};
+
+  for (var r = 1; r < values.length; r++) {
+    if (values[r].join('') === '') continue;
+    var row = r + 1;
+    var team = String(values[r][columns.team] || '').trim();
+    var tileId = String(values[r][columns.tile_id] || '').trim();
+    var itemId = parseInt(values[r][columns.item_id], 10);
+    if (!team || !tileId || isNaN(itemId)) {
+      addFinding(findings, FINDING_WARNING, SHEET_CLAIMS, row, '',
+        'The row has no team, tile_id, or numeric item_id, so it is ignored.',
+        'Complete the row if it should count, or delete it.');
+      continue;
+    }
+
+    // Without a readable Items tab every row would be reported for the same missing cause.
+    if (tiles) {
+      var tile = tiles[tileMapKey(tileId)];
+      if (!tile) {
+        claimsError(findings, row, 'tile_id', 'tile_id "' + tileId + '" is not in Items.',
+          'Restore the tile in Items, or remove the row.');
+      } else if (!tile.items[itemId]) {
+        claimsError(findings, row, 'item_id',
+          'item_id ' + itemId + ' is not an option of tile_id "' + tileId + '".',
+          'Restore the option in Items, or remove the row.');
+      }
+    }
+    if (teams && !teams.names['$' + team]) {
+      addFinding(findings, FINDING_WARNING, SHEET_CLAIMS, row, 'team',
+        '"' + team + '" is not a team on the Teams tab, so nobody receives this progress.',
+        'Correct the spelling, or remove the row.');
+    }
+
+    var contributionKey = JSON.stringify([team, tileId, itemId]);
+    if (contributionRows[contributionKey]) {
+      claimsError(findings, row, 'item_id', 'The same team, tile, and item are credited on row ' +
+        contributionRows[contributionKey] + '.', 'Remove one of the two rows.');
+    } else {
+      contributionRows[contributionKey] = row;
+    }
+
+    var claimId = String(values[r][columns.claim_id] || '');
+    if (claimId && claimIdRows['$' + claimId]) {
+      claimsError(findings, row, 'claim_id', 'claim_id is the same as on row ' +
+        claimIdRows['$' + claimId] + '.', 'Clear claim_id on the row that was copied.');
+    } else if (claimId) {
+      claimIdRows['$' + claimId] = row;
+    }
+
+    var claimedAt = values[r][columns.claimed_at];
+    if (claimedAt && isNaN(new Date(claimedAt).getTime())) {
+      claimsError(findings, row, 'claimed_at', 'claimed_at is not a date/time.',
+        'Enter a Sheet date/time, or clear the cell.');
+    }
+  }
+}
+
+function claimsError(findings, row, field, problem, fix) {
+  addFinding(findings, FINDING_ERROR, SHEET_CLAIMS, row, field, problem, fix);
+}
+
+/** Report every Config problem without repeating any value, or any key it does not know. */
+function inspectConfig(table, now, findings) {
+  var known = ['token', 'admin_token', 'event_start', 'event_end'].concat(RETIRED_CONFIG_KEYS);
+  var entries = {};
+  for (var r = 1; r < table.values.length; r++) {
+    var key = String(table.values[r][0]).trim();
+    if (known.indexOf(key) === -1) continue;
+    if (entries[key]) {
+      addFinding(findings, FINDING_WARNING, SHEET_CONFIG, r + 1, key,
+        key + ' is also set on row ' + entries[key].row + '; only the last row is used.',
+        'Keep one ' + key + ' row.');
+    }
+    entries[key] = { row: r + 1, value: table.values[r][1] };
+  }
+
+  inspectToken(entries.token, 'token', findings);
+  inspectToken(entries.admin_token, 'admin_token', findings);
+  if (entries.token && entries.admin_token && String(entries.token.value).trim() &&
+      String(entries.token.value) === String(entries.admin_token.value)) {
+    addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entries.admin_token.row, 'admin_token',
+      'admin_token is the same as token, so every player can remove claims.',
+      'Replace admin_token with a different value.');
+  }
+
+  var start = inspectBoundary(entries.event_start, 'event_start', findings);
+  var end = inspectBoundary(entries.event_end, 'event_end', findings);
+  if (start && end && start.getTime() > end.getTime()) {
+    addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entries.event_end.row, 'event_end',
+      'event_end is before event_start.', 'Correct whichever boundary is wrong.');
+  } else if (end && end.getTime() < now.getTime()) {
+    addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entries.event_end.row, 'event_end',
+      'event_end has already passed, so every new claim is rejected.',
+      'Set the end of the next event, or leave it if this one is over.');
+  }
+
+  for (var i = 0; i < RETIRED_CONFIG_KEYS.length; i++) {
+    var retired = entries[RETIRED_CONFIG_KEYS[i]];
+    if (!retired) continue;
+    addFinding(findings, FINDING_WARNING, SHEET_CONFIG, retired.row, RETIRED_CONFIG_KEYS[i],
+      'This setting is from an older version and is no longer read.',
+      RETIRED_CONFIG_KEYS[i] === 'discord_webhook' ?
+        'Delete the row. If it ever held a webhook, delete that webhook in Discord too.' :
+        'Delete the row.');
+  }
+}
+
+function inspectToken(entry, key, findings) {
+  if (!entry || entry.value == null || String(entry.value).trim() === '') {
+    addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entry ? entry.row : '', key,
+      key + ' is missing, so requests that need it are refused.',
+      'Enter a long random value, such as a new UUID.');
+    return;
+  }
+  var text = String(entry.value);
+  if (typeof entry.value !== 'string' || text !== text.trim()) {
+    addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entry.row, key,
+      key + ' has an invalid format: it must be plain text with no spaces around it.',
+      'Replace it with a new UUID.');
+  } else if (text.length < MIN_TOKEN_LENGTH) {
+    addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entry.row, key,
+      key + ' is short enough to guess.', 'Replace it with a new UUID.');
+  }
+}
+
+function inspectBoundary(entry, key, findings) {
+  if (!entry) return null;
+  try {
+    return parseEventBoundary(entry.value, key);
+  } catch (err) {
+    addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entry.row, key,
+      key + ' is not a date/time the backend can read.',
+      'Enter a Sheet date/time, or text as yyyy-MM-dd HH:mm.');
+    return null;
+  }
+}
+
+function inspectLeaderboard(teams, findings) {
+  var sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_LEADERBOARD);
+  var fix = 'Run refreshLeaderboard().';
+  if (!sh) {
+    addFinding(findings, FINDING_WARNING, SHEET_LEADERBOARD, '', '', 'The tab is missing.', fix);
+    return;
+  }
+  var range = sh.getRange('A1:G26');
+  var formulas = range.getFormulas();
+  var shown = range.getDisplayValues();
+  for (var i = 0; i < LEADERBOARD_FORMULA_CELLS.length; i++) {
+    var cell = LEADERBOARD_FORMULA_CELLS[i];
+    var column = cell.charCodeAt(0) - 65;
+    var row = parseInt(cell.substring(1), 10);
+    if (!formulas[row - 1][column]) {
+      addFinding(findings, FINDING_WARNING, SHEET_LEADERBOARD, row, cell,
+        'The formula is missing or was typed over.', fix);
+    } else if (String(shown[row - 1][column]).charAt(0) === '#') {
+      addFinding(findings, FINDING_WARNING, SHEET_LEADERBOARD, row, cell,
+        'The formula shows an error, usually because something was typed where it spills.',
+        'Clear anything typed on the tab, then run refreshLeaderboard().');
+    }
+  }
+  if (teams && teams.count > LEADERBOARD_MAX_TEAMS) {
+    addFinding(findings, FINDING_WARNING, SHEET_LEADERBOARD, '', '',
+      'The team summary has room for ' + LEADERBOARD_MAX_TEAMS + ' teams and there are ' +
+      teams.count + '.', 'Claims are unaffected. Use fewer teams if you need the summary.');
+  }
+}
+
+/** Replace the Validation tab's contents. Refuses a tab of that name it did not write. */
+function writeValidationReport(findings, now) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = ss.getSheetByName(SHEET_VALIDATION);
+  if (!sh) {
+    sh = ss.insertSheet(SHEET_VALIDATION);
+  } else if (sh.getLastRow() > 0) {
+    if (sh.getRange(1, 1).getValue() !== VALIDATION_TITLE) {
+      throw new Error('The ' + SHEET_VALIDATION +
+        ' tab holds something else; rename it and run validateEvent() again');
+    }
+    sh.getDataRange().clearContent();
+  }
+
+  var rows = [
+    [VALIDATION_TITLE, '', '', '', '', ''],
+    [validationSummary(findings), '', '', '', '', ''],
+    ['Checked', now, '', '', '', ''],
+    ['Severity', 'Sheet', 'Row', 'Field', 'Problem', 'How to fix']
+  ];
+  for (var i = 0; i < findings.length; i++) {
+    var f = findings[i];
+    rows.push([f.severity, f.sheet, f.row, f.field, sheetText(f.problem), sheetText(f.fix)]);
+  }
+  if (rows.length > sh.getMaxRows()) {
+    sh.insertRowsAfter(sh.getMaxRows(), rows.length - sh.getMaxRows());
+  }
+  sh.getRange(1, 1, rows.length, 6).setValues(rows);
+  sh.getRange(1, 1, 2, 1).setFontWeight('bold');
+  sh.getRange(4, 1, 1, 6).setFontWeight('bold').setBackground('#f1f3f4');
+  sh.setColumnWidths(5, 2, 420);
+}
+
+// ---------------------------------------------------------------------------
+// organizer tools: starting a new event
+// ---------------------------------------------------------------------------
+
+var NEW_EVENT_PHRASE = 'NEW EVENT';
+
+// Everything a new event starts without. Attempts is here because an old claim id must not
+// answer for a new drop.
+var EVENT_HISTORY_SHEETS = [SHEET_CLAIMS, SHEET_ATTEMPTS, SHEET_AUDIT];
+
+// How long the reset keeps the script lock after replacing the tokens. A claim checks its
+// token before it waits for the lock, so one that arrived with the old token could otherwise
+// take the lock next and write an old drop into the new event. Longer than LOCK_TIMEOUT_MS
+// means every such claim gives up first, and its retry presents a token that no longer works.
+var RESET_DRAIN_MS = LOCK_TIMEOUT_MS + 5000;
+
+/**
+ * Archive the finished event and leave the sheet empty for the next one.
+ *
+ * Claims, Attempts, and Audit are copied to dated tabs, checked against the originals, and
+ * only then cleared. Both tokens are replaced and the event window is blanked. Items and Teams
+ * are left alone. Run from the Apps Script editor; the confirmation opens in the spreadsheet.
+ */
+function startNewEvent() {
+  var ui = SpreadsheetApp.getUi();
+  // Before the lock: Apps Script drops locks while a dialog is open.
+  var answer = ui.prompt('Start a new event?',
+    'This copies Claims, Attempts, and Audit to dated archive tabs and clears the live ones, ' +
+    'replaces both tokens so every player is disconnected, and blanks event_start and ' +
+    'event_end. Items and Teams are not changed.\n\nType ' + NEW_EVENT_PHRASE + ' to continue.',
+    ui.ButtonSet.OK_CANCEL);
+  if (answer.getSelectedButton() !== ui.Button.OK ||
+      String(answer.getResponseText()).trim().toUpperCase() !== NEW_EVENT_PHRASE) {
+    ui.alert('Nothing was changed.');
+    return;
+  }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    throw new Error('Could not acquire the script lock. Nothing was changed; try again.');
+  }
+  var result;
+  try {
+    result = resetEventLocked(new Date());
+  } finally {
+    lock.releaseLock();
+  }
+
+  ui.alert('The sheet is ready for a new event.\n\n' +
+    (result.archives.length ? 'Archived to: ' + result.archives.join(', ') + '.' :
+      'There was no history to archive.') +
+    (result.leaderboardReady ? '' :
+      '\n\nThe Leaderboard could not be refreshed. Run refreshLeaderboard().') +
+    '\n\nNext:\n1. Update Items and Teams.\n' +
+    '2. Set event_start and event_end in Config. While they are blank the event is open.\n' +
+    '3. Run validateEvent().\n' +
+    '4. Send players the new token from Config. The /exec URL has not changed.');
+}
+
+/** The reset itself. The caller holds the script lock and has the organizer's confirmation. */
+function resetEventLocked(now) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var problems = [];
+  var tables = inspectSchema(problems);
+  var blocking = problems.filter(function(f) { return f.severity === FINDING_ERROR; });
+  if (blocking.length) {
+    throw new Error('Nothing was changed. Fix the sheet first: ' + blocking.map(function(f) {
+      return f.sheet + (f.field ? ' ' + f.field : '') + ': ' + f.problem;
+    }).join(' '));
+  }
+
+  var archives = archiveHistory(ss, now);
+  var names = archives.map(function(archive) { return archive.name; });
+  try {
+    var cfg = tables[SHEET_CONFIG].sheet;
+    setConfigValue(cfg, 'token', Utilities.getUuid());
+    setConfigValue(cfg, 'admin_token', Utilities.getUuid());
+    SpreadsheetApp.flush();
+    Utilities.sleep(RESET_DRAIN_MS);
+
+    // The lock stops this script, not someone editing the sheet in a browser during the wait.
+    archives.forEach(verifyArchive);
+    archives.forEach(function(archive) { clearDataRows(archive.source); });
+    // Last, so an interrupted reset keeps the old window rather than opening the event.
+    setConfigValue(cfg, 'event_start', '');
+    setConfigValue(cfg, 'event_end', '');
+    SpreadsheetApp.flush();
+  } catch (err) {
+    throw new Error('The reset did not finish. ' +
+      (names.length ? 'The history is safe in: ' + names.join(', ') + '. ' : '') +
+      'Run startNewEvent() again before sending out a token. ' + (err && err.message || err));
+  }
+
+  var leaderboardReady = true;
+  try {
+    var leaderboard = ss.getSheetByName(SHEET_LEADERBOARD);
+    setupLeaderboard(leaderboard || ss.insertSheet(SHEET_LEADERBOARD));
+    SpreadsheetApp.flush();
+  } catch (err) {
+    // Derived view only; the event itself is already reset.
+    console.error('leaderboard refresh failed: ' + err);
+    leaderboardReady = false;
+  }
+  return { archives: names, leaderboardReady: leaderboardReady };
+}
+
+/**
+ * Copy every history tab that has rows, and check each copy. Changes no live tab: if any copy
+ * fails, the ones already made are removed and the event is exactly as it was.
+ */
+function archiveHistory(ss, now) {
+  var stamp = Utilities.formatDate(now, ss.getSpreadsheetTimeZone(), 'yyyy-MM-dd HH.mm.ss');
+  var archives = [];
+  try {
+    EVENT_HISTORY_SHEETS.forEach(function(name) {
+      var source = ss.getSheetByName(name);
+      if (!source || source.getLastRow() <= 1) return;
+      var archive = { source: source, copy: source.copyTo(ss), name: name + ' ' + stamp };
+      archives.push(archive);
+      archive.copy.setName(archive.name);
+    });
+    SpreadsheetApp.flush();
+    archives.forEach(verifyArchive);
+  } catch (err) {
+    archives.forEach(function(archive) {
+      try {
+        ss.deleteSheet(archive.copy);
+      } catch (cleanupErr) {
+        console.error('could not remove an incomplete archive tab: ' + cleanupErr);
+      }
+    });
+    throw new Error('Archiving failed, so nothing was cleared and the tokens still work. ' +
+      (err && err.message || err));
+  }
+  return archives;
+}
+
+function verifyArchive(archive) {
+  var live = JSON.stringify(archive.source.getDataRange().getValues());
+  if (JSON.stringify(archive.copy.getDataRange().getValues()) !== live) {
+    throw new Error('"' + archive.name + '" does not match the live tab.');
+  }
+}
+
+/** Clear contents rather than delete rows, which keeps formats and the Leaderboard's ranges. */
+function clearDataRows(sh) {
+  sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).clearContent();
+}
+
+/** Set every row holding this key, so a duplicate row cannot keep an old credential alive. */
+function setConfigValue(sh, key, value) {
+  var values = sh.getDataRange().getValues();
+  var found = false;
+  for (var r = 1; r < values.length; r++) {
+    if (String(values[r][0]).trim() !== key) continue;
+    sh.getRange(r + 1, 2).setValue(value);
+    found = true;
+  }
+  if (!found) sh.appendRow([key, value]);
+}
+
+// ---------------------------------------------------------------------------
 // one-time setup
 // ---------------------------------------------------------------------------
 
@@ -1012,32 +1815,14 @@ function setupSheet() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
 
   var tabs = {};
-  tabs[SHEET_ITEMS] = [
-    'tile_id', 'tile_name', 'item_id', 'item_name', 'points', 'required_count', 'notes'
-  ];
-  tabs[SHEET_TEAMS] = ['rsn', 'team'];
-  tabs[SHEET_CLAIMS] = [
-    'team', 'tile_id', 'tile_name', 'item_id', 'item_name', 'rsn', 'claimed_at', 'claim_id',
-    'source', 'progress_after', 'completed_tile'
-  ];
-  tabs[SHEET_AUDIT] = ['ts', 'rsn', 'item_id', 'result', 'notes', 'raw_payload', 'tile_id'];
-  tabs[SHEET_ATTEMPTS] = [
-    'claim_id', 'rsn', 'team', 'item_id', 'status', 'tile_id', 'tile_name', 'item_name',
-    'complete', 'recorded_at'
-  ];
-  tabs[SHEET_CONFIG] = ['key', 'value'];
-
-  for (var name in tabs) {
-    var sh = ss.getSheetByName(name);
-    if (!sh) sh = ss.insertSheet(name);
-    if (sh.getLastRow() === 0) {
-      sh.appendRow(tabs[name]);
-      sh.setFrozenRows(1);
-      sh.getRange(1, 1, 1, tabs[name].length).setFontWeight('bold');
-    }
+  for (var name in SHEET_HEADERS) {
+    tabs[name] = ensureTab(ss, name);
+    // Items, Claims, and Attempts each hold a tile_id, and a fresh Attempts tab used to be
+    // the one that did not get this, so an organizer's "007" became 7 there and nowhere else.
+    formatTileIdColumn(tabs[name]);
   }
 
-  var cfg = ss.getSheetByName(SHEET_CONFIG);
+  var cfg = tabs[SHEET_CONFIG];
   if (cfg.getLastRow() <= 1) {
     cfg.appendRow(['token', Utilities.getUuid()]);
     cfg.appendRow(['admin_token', Utilities.getUuid()]);
@@ -1045,18 +1830,11 @@ function setupSheet() {
     cfg.appendRow(['event_end', '']);
   }
 
-  var items = ss.getSheetByName(SHEET_ITEMS);
-  if (headerMap(items.getDataRange().getValues()[0]).tile_id != null) {
-    items.getRange('A:A').setNumberFormat('@');
-  }
+  var items = tabs[SHEET_ITEMS];
   if (items.getLastRow() <= 1) {
     items.appendRow(['11832', 'Bandos chestplate', 11832, 'Bandos chestplate', 1, 1, '']);
     items.appendRow(['21034', 'Dexterous prayer scroll', 21034, 'Dexterous prayer scroll', 1, 1, '']);
     items.appendRow(['4151', 'Abyssal whip', 4151, 'Abyssal whip', 1, 1, '']);
-  }
-  var claims = ss.getSheetByName(SHEET_CLAIMS);
-  if (headerMap(claims.getDataRange().getValues()[0]).tile_id != null) {
-    claims.getRange('B:B').setNumberFormat('@');
   }
 
   var leaderboard = ss.getSheetByName(SHEET_LEADERBOARD);
@@ -1065,7 +1843,7 @@ function setupSheet() {
     setupLeaderboard(leaderboard);
   }
 
-  SpreadsheetApp.getUi().alert('Bingo with Dink Notifications tabs and leaderboard are ready. Fill in Items and Teams, then Deploy > New deployment > Web app.');
+  SpreadsheetApp.getUi().alert('Bingo with Dink Notifications tabs and leaderboard are ready. Fill in Items and Teams, run validateEvent, then Deploy > New deployment > Web app.');
 }
 
 /**
@@ -1155,20 +1933,7 @@ function upgradeGroupedTiles() {
 
     // Terminal-rejection ledger. Without it a retry after a lost response is re-evaluated
     // against current state and can return a different answer for the same claim id.
-    var ss = SpreadsheetApp.getActiveSpreadsheet();
-    var attempts = ss.getSheetByName(SHEET_ATTEMPTS);
-    if (!attempts) attempts = ss.insertSheet(SHEET_ATTEMPTS);
-    if (attempts.getLastRow() === 0) {
-      var attemptHeaders = [
-        'claim_id', 'rsn', 'team', 'item_id', 'status', 'tile_id', 'tile_name', 'item_name',
-        'complete', 'recorded_at'
-      ];
-      attempts.appendRow(attemptHeaders);
-      attempts.setFrozenRows(1);
-      attempts.getRange(1, 1, 1, attemptHeaders.length).setFontWeight('bold');
-    }
-    // tile_id is a text identifier even when it looks like a number, as on Items and Claims.
-    attempts.getRange('F:F').setNumberFormat('@');
+    formatTileIdColumn(ensureTab(SpreadsheetApp.getActiveSpreadsheet(), SHEET_ATTEMPTS));
 
     SpreadsheetApp.flush();
     setupLeaderboard(sheet(SHEET_LEADERBOARD));
@@ -1247,6 +2012,65 @@ function scrubLegacySensitiveData() {
   );
 }
 
+// ---------------------------------------------------------------------------
+// leaderboard formula fragments
+//
+// The derived columns are five variations on one question: for each team and each tile, how
+// many distinct items has that team contributed, and is that at least the tile's threshold?
+// Every column needs the same sub-expressions to ask it, and they were written out once per
+// column -- so "required_count is blank, treat it as 1" appeared four times, and a correction
+// to any of these rules had to be made in every copy or the columns would stop adding up.
+//
+// They are spreadsheet source text, not JavaScript, and they name the LET bindings the
+// formulas below declare: TEAMS and TILE_IDS stand alone, REQUIRED reads `tileIds`, and
+// PROGRESS reads `team` and `tileId`.
+// ---------------------------------------------------------------------------
+
+/** Every team on the Teams tab, deduplicated and sorted, ignoring blank padding rows. */
+var TEAMS = 'SORT(UNIQUE(FILTER(Teams!B2:B,Teams!B2:B<>"")))';
+
+/** Every logical tile on the Items tab, in first-seen order. */
+var TILE_IDS = 'UNIQUE(FILTER(Items!A2:A,Items!A2:A<>""))';
+
+/** Each tile's threshold, defaulting a blank required_count to 1, as the backend does. */
+var REQUIRED = 'MAP(tileIds,LAMBDA(tileId,LET(value,' +
+  'INDEX(FILTER(Items!F2:F,Items!A2:A=tileId),1),IF(value="",1,value))))';
+
+/** Each tile's points value, which may be blank; the callers default it to 1. */
+var TILE_POINTS = 'MAP(tileIds,LAMBDA(tileId,INDEX(FILTER(Items!E2:E,Items!A2:A=tileId),1)))';
+
+/**
+ * How many distinct items a team has contributed to a tile.
+ *
+ * The trailing "<>" is load-bearing: without it COUNTUNIQUEIFS counts "no matches" as one
+ * distinct value, so every team would show one item of progress on every tile.
+ */
+var PROGRESS = 'COUNTUNIQUEIFS(Claims!D2:D,Claims!A2:A,team,Claims!B2:B,tileId,' +
+  'Claims!D2:D,"<>")';
+
+/**
+ * Tiles per team, counting those whose progress stands in the given relation to the
+ * threshold: '>=' for completed, '<' for remaining.
+ */
+function tileCountFormula(comparator) {
+  return '=IFERROR(LET(teams,' + TEAMS + ',' +
+    'tileIds,' + TILE_IDS + ',' +
+    'required,' + REQUIRED + ',' +
+    'MAP(teams,LAMBDA(team,SUM(MAP(tileIds,required,LAMBDA(tileId,needed,' +
+    'IF(' + PROGRESS + comparator + 'needed,1,0))))))),"")';
+}
+
+/** The same split as {@link tileCountFormula}, weighted by each tile's points. */
+function tilePointsFormula(comparator) {
+  return '=IFERROR(LET(teams,' + TEAMS + ',' +
+    'tileIds,' + TILE_IDS + ',' +
+    'tilePoints,' + TILE_POINTS + ',' +
+    'required,' + REQUIRED + ',' +
+    'MAP(teams,LAMBDA(team,SUM(MAP(tileIds,tilePoints,required,LAMBDA(tileId,points,needed,' +
+    'IF(' + PROGRESS + comparator + 'needed,' +
+    'IF(points="",1,points),0))))))),"")';
+}
+
 /**
  * Creates a derived, read-only event view. Claims remains authoritative; these formulas
  * only summarize it and recalculate automatically when Items, Teams, or Claims changes.
@@ -1266,49 +2090,14 @@ function setupLeaderboard(sh) {
   sh.getRange('A4:E4').setValues([
     ['Team', 'Completed', 'Points', 'Remaining Tiles', 'Remaining Points']
   ]);
-  sh.getRange('A5').setFormula(
-    '=IFERROR(SORT(UNIQUE(FILTER(Teams!B2:B,Teams!B2:B<>""))),"")'
-  );
-  sh.getRange('B5').setFormula(
-    '=IFERROR(LET(teams,SORT(UNIQUE(FILTER(Teams!B2:B,Teams!B2:B<>""))),' +
-    'tileIds,UNIQUE(FILTER(Items!A2:A,Items!A2:A<>"")),' +
-    'required,MAP(tileIds,LAMBDA(tileId,LET(value,' +
-    'INDEX(FILTER(Items!F2:F,Items!A2:A=tileId),1),IF(value="",1,value)))),' +
-    'MAP(teams,LAMBDA(team,SUM(MAP(tileIds,required,LAMBDA(tileId,needed,' +
-    'IF(COUNTUNIQUEIFS(Claims!D2:D,Claims!A2:A,team,Claims!B2:B,tileId,' +
-    'Claims!D2:D,"<>")>=needed,1,0))))))),"")'
-  );
-  sh.getRange('C5').setFormula(
-    '=IFERROR(LET(teams,SORT(UNIQUE(FILTER(Teams!B2:B,Teams!B2:B<>""))),' +
-    'tileIds,UNIQUE(FILTER(Items!A2:A,Items!A2:A<>"")),' +
-    'tilePoints,MAP(tileIds,LAMBDA(tileId,INDEX(FILTER(Items!E2:E,Items!A2:A=tileId),1))),' +
-    'required,MAP(tileIds,LAMBDA(tileId,LET(value,' +
-    'INDEX(FILTER(Items!F2:F,Items!A2:A=tileId),1),IF(value="",1,value)))),' +
-    'MAP(teams,LAMBDA(team,SUM(MAP(tileIds,tilePoints,required,LAMBDA(tileId,points,needed,' +
-    'IF(COUNTUNIQUEIFS(Claims!D2:D,Claims!A2:A,team,Claims!B2:B,tileId,' +
-    'Claims!D2:D,"<>")>=needed,' +
-    'IF(points="",1,points),0))))))),"")'
-  );
-  sh.getRange('D5').setFormula(
-    '=IFERROR(LET(teams,SORT(UNIQUE(FILTER(Teams!B2:B,Teams!B2:B<>""))),' +
-    'tileIds,UNIQUE(FILTER(Items!A2:A,Items!A2:A<>"")),' +
-    'required,MAP(tileIds,LAMBDA(tileId,LET(value,' +
-    'INDEX(FILTER(Items!F2:F,Items!A2:A=tileId),1),IF(value="",1,value)))),' +
-    'MAP(teams,LAMBDA(team,SUM(MAP(tileIds,required,LAMBDA(tileId,needed,' +
-    'IF(COUNTUNIQUEIFS(Claims!D2:D,Claims!A2:A,team,Claims!B2:B,tileId,' +
-    'Claims!D2:D,"<>")<needed,1,0))))))),"")'
-  );
-  sh.getRange('E5').setFormula(
-    '=IFERROR(LET(teams,SORT(UNIQUE(FILTER(Teams!B2:B,Teams!B2:B<>""))),' +
-    'tileIds,UNIQUE(FILTER(Items!A2:A,Items!A2:A<>"")),' +
-    'tilePoints,MAP(tileIds,LAMBDA(tileId,INDEX(FILTER(Items!E2:E,Items!A2:A=tileId),1))),' +
-    'required,MAP(tileIds,LAMBDA(tileId,LET(value,' +
-    'INDEX(FILTER(Items!F2:F,Items!A2:A=tileId),1),IF(value="",1,value)))),' +
-    'MAP(teams,LAMBDA(team,SUM(MAP(tileIds,tilePoints,required,LAMBDA(tileId,points,needed,' +
-    'IF(COUNTUNIQUEIFS(Claims!D2:D,Claims!A2:A,team,Claims!B2:B,tileId,' +
-    'Claims!D2:D,"<>")<needed,' +
-    'IF(points="",1,points),0))))))),"")'
-  );
+  sh.getRange('A5').setFormula('=IFERROR(' + TEAMS + ',"")');
+  // Completed and Remaining Tiles are the same count either side of the threshold, as are
+  // Points and Remaining Points. Building each pair from one expression is what keeps them
+  // adding up to the whole board after someone edits the definition of "done".
+  sh.getRange('B5').setFormula(tileCountFormula('>='));
+  sh.getRange('C5').setFormula(tilePointsFormula('>='));
+  sh.getRange('D5').setFormula(tileCountFormula('<'));
+  sh.getRange('E5').setFormula(tilePointsFormula('<'));
 
   // The backend refuses board and claim requests while any Claims row fails validation, but
   // the organizer is looking at this tab, not an HTTP response. Surface the same check here,
@@ -1328,18 +2117,14 @@ function setupLeaderboard(sh) {
     '=IFERROR(UNIQUE(FILTER({Items!A2:A,Items!B2:B,Items!E2:E,Items!F2:F},' +
     'Items!A2:A<>"")),"")'
   );
-  sh.getRange('E25').setFormula(
-    '=IFERROR(TRANSPOSE(SORT(UNIQUE(FILTER(Teams!B2:B,Teams!B2:B<>"")))),"")'
-  );
+  sh.getRange('E25').setFormula('=IFERROR(TRANSPOSE(' + TEAMS + '),"")');
   sh.getRange('E26').setFormula(
-    '=IFERROR(LET(tileIds,UNIQUE(FILTER(Items!A2:A,Items!A2:A<>"")),' +
-    'required,MAP(tileIds,LAMBDA(tileId,LET(value,' +
-    'INDEX(FILTER(Items!F2:F,Items!A2:A=tileId),1),IF(value="",1,value)))),' +
-    'teams,SORT(UNIQUE(FILTER(Teams!B2:B,Teams!B2:B<>""))),' +
+    '=IFERROR(LET(tileIds,' + TILE_IDS + ',' +
+    'required,' + REQUIRED + ',' +
+    'teams,' + TEAMS + ',' +
     'MAKEARRAY(ROWS(tileIds),ROWS(teams),LAMBDA(rowIndex,columnIndex,' +
     'LET(team,INDEX(teams,columnIndex,1),tileId,INDEX(tileIds,rowIndex,1),' +
-    'needed,INDEX(required,rowIndex,1),progress,COUNTUNIQUEIFS(Claims!D2:D,' +
-    'Claims!A2:A,team,Claims!B2:B,tileId,Claims!D2:D,"<>"),' +
+    'needed,INDEX(required,rowIndex,1),progress,' + PROGRESS + ',' +
     'claimedBy,IF(progress>=needed,INDEX(FILTER(Claims!F2:F,Claims!A2:A=team,' +
     'Claims!B2:B=tileId),needed),""),winningItem,IF(progress>=needed,' +
     'INDEX(FILTER(Claims!E2:E,Claims!A2:A=team,Claims!B2:B=tileId),needed),""),' +
