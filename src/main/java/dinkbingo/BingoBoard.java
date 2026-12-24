@@ -42,17 +42,23 @@ public final class BingoBoard {
     @Nullable
     private final List<TeamActivity> activity;
 
+    /** Every team's score, or null if the backend does not send it. */
+    @Nullable
+    private final TeamStandings standings;
+
     public BingoBoard(@Nullable String team, List<BingoTile> tiles, boolean eventOpen) {
-        this(team, tiles, eventOpen, null);
+        this(team, tiles, eventOpen, null, null);
     }
 
     public BingoBoard(
         @Nullable String team,
         List<BingoTile> tiles,
         boolean eventOpen,
-        @Nullable List<TeamActivity> activity
+        @Nullable List<TeamActivity> activity,
+        @Nullable TeamStandings standings
     ) {
         this.team = team;
+        this.standings = standings;
         this.activity = activity == null
             ? null : Collections.unmodifiableList(new ArrayList<>(activity));
         this.tiles = Collections.unmodifiableList(new ArrayList<>(tiles));

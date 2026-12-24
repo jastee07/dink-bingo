@@ -1049,6 +1049,8 @@ public class BingoPanel extends PluginPanel {
         RowSink rows = new RowSink(itemsPanel);
         if (section == PanelSection.ACTIVITY) {
             addActivityRows(rows, board.getActivity());
+        } else if (section == PanelSection.STANDINGS) {
+            addStandingsRows(rows, board.getStandings());
         } else {
             addBoardRows(rows, board, boardView, hideCompletedTiles);
         }
@@ -1135,6 +1137,64 @@ public class BingoPanel extends PluginPanel {
         // The sidebar is narrow enough to cut any of the lines short.
         String tooltip = boardText(entry.getItemName() + ". " + tile + ". " + who + ", " + when);
         row.setToolTipText(tooltip);
+        return row;
+    }
+
+    /** Where the player's team stands, then every team in the order the backend ranked them. */
+    private void addStandingsRows(RowSink rows, @Nullable TeamStandings standings) {
+        if (standings == null) {
+            emptyState = "Standings are unavailable. This event's backend is an older version "
+                + "that does not send them.";
+            rows.add(buildEmptyRow(emptyState));
+            return;
+        }
+        String summary = standingsSummary(standings);
+        if (!summary.isEmpty()) {
+            rows.add(buildEmptyRow(summary));
+        }
+        for (TeamStandings.Row row : standings.getRows()) {
+            rows.add(buildStandingRow(row));
+        }
+        int hidden = standings.getTeamCount() - standings.getRows().size();
+        if (hidden > 0) {
+            rows.add(buildEmptyRow(hidden + " more " + (hidden == 1 ? "team is" : "teams are")
+                + " not listed."));
+        }
+    }
+
+    private static String standingsSummary(TeamStandings standings) {
+        for (TeamStandings.Row own : standings.getRows()) {
+            if (!own.isYours()) {
+                continue;
+            }
+            long sharing = standings.getRows().stream()
+                .filter(row -> row.getRank() == own.getRank()).count();
+            return "Your team is " + (sharing > 1 ? "tied for #" : "#") + own.getRank()
+                + " of " + standings.getTeamCount() + ".";
+        }
+        return "";
+    }
+
+    /** The player's own team is named in words as well as coloured. */
+    private static JPanel buildStandingRow(TeamStandings.Row standing) {
+        JPanel row = itemRowPanel();
+        Color color = standing.isYours() ? ColorScheme.PROGRESS_COMPLETE_COLOR : OPEN_COLOR;
+
+        JLabel rank = smallLabel("#" + standing.getRank(), color);
+        rank.setPreferredSize(new Dimension(28, rank.getPreferredSize().height));
+        row.add(rank, BorderLayout.WEST);
+
+        JPanel lines = new JPanel(new GridLayout(0, 1));
+        lines.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+        lines.add(smallLabel(boardText(standing.getTeam()), color));
+        lines.add(smallLabel((standing.isYours() ? "Your team: " : "")
+            + standing.getCompleted() + " done, " + standing.getRemaining() + " left",
+            ColorScheme.LIGHT_GRAY_COLOR));
+        row.add(lines, BorderLayout.CENTER);
+        row.add(smallLabel(standing.getPoints() + (standing.getPoints() == 1 ? " pt" : " pts"),
+            color), BorderLayout.EAST);
+
+        row.setToolTipText(boardText(standing.getTeam()));
         return row;
     }
 

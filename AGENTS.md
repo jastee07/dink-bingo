@@ -38,7 +38,7 @@ with a reversible test tile separately when the change affects the Dink handoff.
   report. `SystemStatus` is an immutable snapshot of what the plugin already knows and
   `SystemCheck` turns it into rows; both are pure and free of Swing. Read-only by
   construction: `SystemStatus` carries no URL or token, so no row can put either on screen.
-- `PanelSection.java`, `TeamActivity.java`: the sidebar's tabs and the data behind them. Every tab
+- `PanelSection.java`, `TeamActivity.java`, `TeamStandings.java`: the sidebar's tabs and the data behind them. Every tab
   is drawn by the same render from the same board snapshot; none of them fetches anything.
 - `BoardFilter.java`, `BoardProgressFilter.java`, `BoardSort.java`: how the sidebar narrows and
   orders the rows. A view over the immutable board only; nothing here may affect claim

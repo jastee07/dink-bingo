@@ -4,7 +4,8 @@ package dinkbingo;
 enum PanelSection {
 
     TILES("Tiles"),
-    ACTIVITY("Activity");
+    ACTIVITY("Activity"),
+    STANDINGS("Standings");
 
     private final String label;
 

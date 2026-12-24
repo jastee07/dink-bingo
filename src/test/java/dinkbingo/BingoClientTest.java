@@ -244,6 +244,20 @@ class BingoClientTest {
             board.getActivity());
     }
 
+    @Test
+    void parsesTheStandingsInTheOrderTheyAreRanked() throws Exception {
+        server.enqueue(json("{\"status\":\"ok\",\"team\":\"Bravo\",\"eventOpen\":true,\"tiles\":[]," +
+            "\"standings\":{\"teamCount\":7,\"teams\":[" +
+            "{\"rank\":1,\"team\":\"Zed\",\"points\":5,\"completed\":2,\"remaining\":3,\"yours\":false}," +
+            "{\"rank\":2,\"team\":\"Bravo\",\"points\":3,\"completed\":1,\"remaining\":4,\"yours\":true}]}}"));
+
+        BingoBoard board = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS).getBoard();
+
+        assertEquals(new TeamStandings(7, Arrays.asList(
+            new TeamStandings.Row(1, "Zed", 5, 2, 3, false),
+            new TeamStandings.Row(2, "Bravo", 3, 1, 4, true))), board.getStandings());
+    }
+
     /** An older backend is not the same as a team that has done nothing. */
     @Test
     void aBackendThatSendsNoTeamViewsStillLoadsTheBoard() throws Exception {
@@ -253,6 +267,7 @@ class BingoClientTest {
 
         assertTrue(result.isSuccess());
         assertNull(result.getBoard().getActivity());
+        assertNull(result.getBoard().getStandings());
     }
 
     @Test

@@ -174,6 +174,22 @@ If the tab says recent activity is unavailable, the event's backend is older tha
 the organizer needs to [deploy the current `Code.gs`](backend/README.md#setup). Everything else
 keeps working.
 
+### Standings
+
+The **Standings** tab ranks every team on the `Teams` tab by points, with completed and remaining
+tiles, and marks yours. It also comes with the board refresh.
+
+- A tile's points count only once your team has contributed enough items to complete it. Partial
+  progress is worth nothing.
+- Teams with equal points share a rank, whatever their tile counts, and the next rank is skipped:
+  1, 2, 2, 4. Tied teams are listed by name.
+- The totals come from the same `Items` and `Claims` data that decides claims, and match the
+  sheet's `Leaderboard` tab, which stays available for spectators.
+
+Everyone with the event token can see every team's name and totals. No player names, tiles, or items
+of other teams are included. If the tab says standings are unavailable, the backend needs updating,
+as for recent activity.
+
 ### Testing the Dink handoff
 
 The plugin can load the board and claim tiles perfectly while Dink delivery is still broken —
@@ -304,7 +320,8 @@ alone does not authorize board access or claims. It stops drive-by posts but not
 participant. The mitigations are visibility and reversibility:
 
 - Board lookup sends the player's RSN and event token to the organizer's Apps Script. It returns
-  the team's board and its [recent activity](#recent-activity).
+  the team's board, its [recent activity](#recent-activity), and every team's
+  [standing](#standings).
 - Contributions additionally send item id/name, loot source, and a random claim id.
 - No RuneLite account hash is collected.
 - `Audit` stores only allowlisted operational fields; tokens and webhook URLs are redacted.

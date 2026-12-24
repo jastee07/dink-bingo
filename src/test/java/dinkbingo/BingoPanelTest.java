@@ -1225,7 +1225,7 @@ class BingoPanelTest {
     private static final Instant NOON = Instant.parse("2026-01-20T12:00:00Z");
 
     private static BingoBoard boardWithActivity(TeamActivity... activity) {
-        return new BingoBoard("Team One", tiles(), true, Arrays.asList(activity));
+        return new BingoBoard("Team One", tiles(), true, Arrays.asList(activity), null);
     }
 
     @Test
@@ -1283,6 +1283,53 @@ class BingoPanelTest {
         show(panel, PanelSection.ACTIVITY);
 
         assertAllTextIsSafe(panel);
+    }
+
+    @Test
+    void standingsMarkThePlayersTeamAndSayWhenItIsTied() throws Exception {
+        BingoPanel panel = panel();
+        render(panel, boardWithStandings(5,
+            new TeamStandings.Row(1, "Zed", 5, 2, 3, false),
+            new TeamStandings.Row(2, "Alpha", 1, 1, 4, false),
+            new TeamStandings.Row(2, "Bravo", 1, 1, 4, true)), BoardView.NAMED_TILES, false);
+
+        show(panel, PanelSection.STANDINGS);
+
+        List<List<String>> rows = rowTexts(panel);
+        assertEquals(5, rows.size(), rows.toString());
+        assertTrue(rows.get(0).get(0).contains("Your team is tied for #2 of 5."), rows.toString());
+        assertTrue(rows.get(1).containsAll(
+            Arrays.asList("#1", "Zed", "5 pts", "2 done, 3 left")), rows.toString());
+        assertTrue(rows.get(3).containsAll(
+            Arrays.asList("#2", "Bravo", "1 pt", "Your team: 1 done, 4 left")), rows.toString());
+        assertTrue(rows.get(4).get(0).contains("2 more teams are not listed."), rows.toString());
+        assertFalse(filterBarVisible(panel));
+    }
+
+    @Test
+    void standingsAnOlderBackendDoesNotSendAreUnavailable() throws Exception {
+        BingoPanel panel = panel();
+        show(panel, PanelSection.STANDINGS);
+        render(panel, boardWithActivity(), BoardView.NAMED_TILES, false);
+        assertTrue(panel.emptyStateText().contains("unavailable"), panel.emptyStateText());
+        assertTrue(panel.emptyStateText().contains("older version"), panel.emptyStateText());
+    }
+
+    @Test
+    void teamNamesInTheStandingsCannotBecomeSwingMarkup() throws Exception {
+        BingoPanel panel = panel();
+        render(panel, boardWithStandings(1, new TeamStandings.Row(
+            1, "<html><img src='http://tracker.invalid/x.png'>", 1, 1, 0, true)),
+            BoardView.NAMED_TILES, false);
+
+        show(panel, PanelSection.STANDINGS);
+
+        assertAllTextIsSafe(panel);
+    }
+
+    private static BingoBoard boardWithStandings(int teamCount, TeamStandings.Row... rows) {
+        return new BingoBoard("Bravo", tiles(), true, null,
+            new TeamStandings(teamCount, Arrays.asList(rows)));
     }
 
     /** A board that arrives just as the player clicks a tab must still be drawn. */

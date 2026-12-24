@@ -2369,4 +2369,72 @@ assert.strictEqual(busyActivity[0].itemName, "x".repeat(100),
   "a blank recorded name falls back to Items, and long text is cut");
 assert.strictEqual(busyActivity[0].claimedAt, null, "a missing time is reported as missing");
 
+// ---------------------------------------------------------------------------
+// Team standings in the board response (#45)
+// ---------------------------------------------------------------------------
+
+const claimed = (team, tileId, itemId, id) =>
+  [team, tileId, "", itemId, "", "Jake", claimedOn, id, "Secret source", 1, true];
+const standingsWorld = worldWith(t => {
+  t.Teams = [["rsn", "team"], ["Pat", "Zed"], ["Jake", "Bravo"], ["Sam", "Bravo"],
+    ["Alex", "Alpha"], ["Kim", "Idle"], ["Lee", "Partial"]];
+  t.Claims.splice(1);
+  t.Claims.push(
+    // Zed: 5 points from one grouped tile. Alpha and Bravo: 3 points each. Partial: 1 of 2.
+    claimed("Zed", "dye", 26807, "s-1"), claimed("Zed", "dye", 26809, "s-2"),
+    claimed("Bravo", "whip", 4151, "s-3"), claimed("Alpha", "whip", 4151, "s-4"),
+    claimed("Partial", "dye", 26811, "s-5"),
+    // Nobody is on this team, so it has no row here or on the Leaderboard.
+    claimed("Ghost", "whip", 4151, "s-6"));
+});
+const row = (rank, team, points, completed, yours) =>
+  ({ rank, team, points, completed, remaining: 2 - completed, yours: !!yours });
+assert.deepStrictEqual(boardFor(standingsWorld, "Jake").standings, {
+  teamCount: 5,
+  teams: [row(1, "Zed", 5, 1), row(2, "Alpha", 3, 1), row(2, "Bravo", 3, 1, true),
+    row(4, "Idle", 0, 0), row(4, "Partial", 0, 0)]
+});
+assert.deepStrictEqual(
+  boardFor(standingsWorld, "Alex").standings.teams.filter(team => team.yours).map(t => t.team),
+  ["Alpha"], "each caller has their own team marked");
+assert.strictEqual(boardFor(standingsWorld, "Nobody").standings, null);
+assert(!/s-\d|Secret source|secret-0123/.test(JSON.stringify(boardFor(standingsWorld, "Jake"))));
+
+// The caller's row agrees with the tiles in the same response.
+const standingsBoard = boardFor(standingsWorld, "Pat");
+const zed = standingsBoard.standings.teams.find(team => team.yours);
+const zedTiles = standingsBoard.tiles.filter(tile => tile.claimed);
+assert.strictEqual(zed.completed, zedTiles.length);
+assert.strictEqual(zed.remaining, standingsBoard.remaining);
+assert.strictEqual(zed.points, zedTiles.reduce((sum, tile) => sum + tile.points, 0));
+
+// Dropping back under the threshold takes the points away again.
+output(standingsWorld.context.handleUnclaim({
+  admin_token: ADMIN_TOKEN, team: "Zed", tile_id: "dye", item_id: 26807
+}));
+assert.deepStrictEqual(boardFor(standingsWorld, "Pat").standings.teams, [
+  row(1, "Alpha", 3, 1), row(1, "Bravo", 3, 1),
+  row(3, "Idle", 0, 0), row(3, "Partial", 0, 0), row(3, "Zed", 0, 0, true)]);
+
+// An invalid Claims row refuses the whole response instead of ranking teams on it.
+[claimed("Alpha", "gone", 4151, "bad-1"), claimed("Alpha", "whip", 26811, "bad-2"),
+  claimed("Alpha", "whip", 4151, "bad-3")].forEach(bad => {
+  const answer = boardFor(worldWith(t => t.Claims.push(bad, claimed("Alpha", "whip", 4151, "x"))),
+    "Jake");
+  assert.strictEqual(answer.status, "error");
+  assert.strictEqual(answer.standings, undefined);
+  assert.strictEqual(answer.activity, undefined);
+});
+
+const manyTeams = boardFor(worldWith(t => {
+  t.Teams.splice(1);
+  for (let i = 100; i < 170; i++) t.Teams.push(["Player " + i, "Team " + i]);
+  t.Claims.splice(1);
+  t.Claims.push(claimed("Team 169", "whip", 4151, "c-1"));
+}), "Player 168").standings;
+assert.strictEqual(manyTeams.teamCount, 70);
+assert.strictEqual(manyTeams.teams.length, 51, "the first 50 teams and the caller's own");
+assert.strictEqual(manyTeams.teams[0].team, "Team 169");
+assert.deepStrictEqual(manyTeams.teams[50], row(2, "Team 168", 0, 0, true));
+
 console.log("Apps Script grouped-tile and security tests passed");

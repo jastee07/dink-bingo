@@ -43,8 +43,28 @@ public class BingoResponses {
         /** Absent from a backend deployed before this field existed. */
         @Nullable
         List<BoardActivity> activity;
+        /** Absent from a backend deployed before this field existed. */
+        @Nullable
+        BoardStandings standings;
         @Nullable
         String error;
+    }
+
+    @Data
+    public static class BoardStandings {
+        int teamCount;
+        @Nullable
+        List<BoardStanding> teams;
+    }
+
+    @Data
+    public static class BoardStanding {
+        int rank;
+        String team;
+        int points;
+        int completed;
+        int remaining;
+        boolean yours;
     }
 
     @Data

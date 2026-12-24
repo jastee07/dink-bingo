@@ -165,7 +165,22 @@ that does not receive a field says that view is unavailable.
 - After a rename, `tileName` is the current name from `Items` and `itemName` is the one recorded
   with the claim, as on the board itself.
 
-To change the limit, edit `ACTIVITY_LIMIT` in `Code.gs` and redeploy.
+`standings` is `{teamCount, teams}`. Each team has `rank`, `team`, `points`, `completed`,
+`remaining`, and `yours`, which marks the caller's team. A caller who is not on `Teams` gets
+`null`.
+
+- Totals are counted from the validated `Items` and `Claims` rows, not read from the `Leaderboard`
+  cells, and match them. If a `Claims` row is invalid, the whole request fails as it does for the
+  board, so teams are never ranked on bad data.
+- Teams are ordered by points. Equal points share a rank and the next rank is skipped. Tied teams
+  are listed by name, in character-code order.
+- The first 50 teams are returned, plus the caller's own if it is lower. `teamCount` is the number
+  of teams in the event.
+- Team names are exact, as everywhere in the backend. The `Leaderboard` formulas ignore
+  capitalization, so two names that differ only by case can disagree between the two.
+  `validateEvent` warns about them.
+
+To change the limits, edit `ACTIVITY_LIMIT` and `STANDINGS_LIMIT` in `Code.gs` and redeploy.
 
 ### Concurrency and retries
 

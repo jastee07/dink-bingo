@@ -111,7 +111,8 @@ Keep `admin_token` and the editable Sheet URL to yourself.
 - `Claims` is the live board state. One row = one accepted distinct item contribution. A 3-of-5
   tile can therefore have up to three active rows for one team; quantities never create extra
   progress.
-- `Leaderboard` is the organizer/spectator view. The same tile can show claimed for one team
+- `Leaderboard` is the organizer/spectator view; players see the same totals in the sidebar's
+  **Standings** tab. The same tile can show claimed for one team
   and partial or open for another; its summary and progress matrix update automatically from
   `Claims`.
 - `Audit` logs claim and unclaim attempts including rejects, using an allowlist that excludes
@@ -178,6 +179,7 @@ the final leaderboard.
    organizer moves you to a different backend or token.
 9. The **Activity** tab shows your team's 15 newest contributions: what dropped, which tile it
    counted toward, and who got it when. Use it to confirm that a teammate's drop registered.
+   The **Standings** tab ranks every team by points and marks yours.
 
 Nothing else is needed. You don't pick your team, you don't enter item ids, and you don't have
 to remember to do anything when a drop lands.
@@ -333,7 +335,7 @@ for it, which is faster than matching a symptom below. The table stays as the re
 | Chat says "that claim id was already used" | One claim id was reused for a different drop. The backend refuses to replay another player's outcome. Harmless once; report it if it repeats. |
 | Chat says "missing a player name or item id" | The claim had no RSN, or the item id was not a number, so nothing was recorded. This is not an out-of-date deployment. Log in, wait for the world to finish loading, and get the drop again. |
 | Chat says "couldn't reach the backend" | No response arrived at all, so nothing was recorded. The same item is submitted again if you get another. |
-| **Activity** tab says it is unavailable | The backend was deployed before this view existed. The organizer needs to paste the current `Code.gs` and deploy a new version. The board and claims are unaffected. |
+| **Activity** or **Standings** tab says it is unavailable | The backend was deployed before these views existed. The organizer needs to paste the current `Code.gs` and deploy a new version. The board and claims are unaffected. |
 | Panel says "Backend error: Claims row N ..." | A `Claims` row credits a tile or item that `Items` no longer lists, usually a manual edit or a mid-event rename. The `Leaderboard` tab's **Claims integrity** cell shows the same thing. Restore the tile/option in `Items`, or remove the row with admin unclaim. Board loads and claims both fail until it is fixed. |
 
 ### Screenshot verification overlay
