@@ -10,6 +10,8 @@ import javax.swing.ScrollPaneConstants;
 import javax.swing.SwingUtilities;
 import java.awt.BorderLayout;
 import java.awt.Component;
+import java.awt.event.ContainerAdapter;
+import java.awt.event.ContainerEvent;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -23,6 +25,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
@@ -45,6 +48,7 @@ class BingoPanelTest {
 
         // Nothing has loaded yet, so there is nothing to describe.
         panel.render(board, true, BoardView.NAMED_TILES, false);
+        flush();
         assertEquals("", panel.freshnessText());
 
         panel.markRefreshing();
@@ -52,6 +56,7 @@ class BingoPanelTest {
 
         panel.markRefreshSucceeded();
         panel.render(board, true, BoardView.NAMED_TILES, false);
+        flush();
         String updated = panel.freshnessText();
         assertTrue(updated.startsWith("Updated "), updated);
 
@@ -67,6 +72,7 @@ class BingoPanelTest {
         // Recovery clears the warning.
         panel.markRefreshSucceeded();
         panel.render(board, true, BoardView.NAMED_TILES, false);
+        flush();
         assertEquals(updated, panel.freshnessText());
     }
 
@@ -85,6 +91,7 @@ class BingoPanelTest {
 
         panel.markRefreshSucceeded();
         panel.render(board, true, BoardView.NAMED_TILES, false);
+        flush();
         String afterRefresh = panel.freshnessText();
 
         panel.setClock(Clock.fixed(Instant.parse("2026-09-15T18:00:00Z"), ZoneOffset.UTC));
@@ -126,6 +133,7 @@ class BingoPanelTest {
 
         panel.markRefreshSucceeded();
         panel.render(board, true, BoardView.NAMED_TILES, false);
+        flush();
         assertFalse(panel.freshnessText().isEmpty());
 
         panel.resetFreshness();
@@ -142,10 +150,71 @@ class BingoPanelTest {
 
         panel.markRefreshSucceeded();
         panel.render(board, true, BoardView.NAMED_TILES, false);
+        flush();
         assertFalse(panel.freshnessText().isEmpty());
 
         panel.renderLoading();
+        flush();
         assertEquals("", panel.freshnessText());
+
+        // The flag is updated with the message, on the event thread. A filter change that
+        // observed the previous board would paint those rows back over the error.
+        panel.render(board, true, BoardView.NAMED_TILES, false);
+        flush();
+        int beforeError = panel.renderCount();
+        panel.renderLoadError("bad_token");
+        awaitRender(panel, beforeError);
+        assertEquals("", panel.freshnessText());
+        onEdt(() -> panel.setSearch("whip"));
+        flush();
+        assertEquals("Couldn't load board", headerText(panel));
+    }
+
+    /**
+     * Removing the old rows runs events already queued behind that render. A load error
+     * requested from inside that removal is the screen that has to remain: the board render
+     * has already started, and painting it afterwards covers the error while the freshness
+     * flag still says there is nothing on screen.
+     */
+    @Test
+    void aScreenRequestedDuringRowRemovalIsTheOneThatStays() throws Exception {
+        BingoPanel panel = panel();
+        panel.markRefreshSucceeded();
+        BingoBoard board = new BingoBoard("Team One", tiles(), true);
+        render(panel, board, BoardView.NAMED_TILES, false);
+
+        boolean[] requested = {false};
+        Runnable triggerLoadError = () -> {
+            if (requested[0]) {
+                return;
+            }
+            requested[0] = true;
+            panel.renderLoadError("bad_token");
+        };
+        onEdt(() -> {
+            JPanel list = itemList(panel);
+            list.addContainerListener(new ContainerAdapter() {
+                @Override
+                public void componentRemoved(ContainerEvent e) {
+                    triggerLoadError.run();
+                }
+            });
+            list.add(new JPanel() {
+                @Override
+                public void removeNotify() {
+                    super.removeNotify();
+                    triggerLoadError.run();
+                }
+            }, 0);
+        });
+
+        int before = panel.renderCount();
+        panel.render(board, true, BoardView.NAMED_TILES, false);
+        awaitRender(panel, before);
+
+        assertTrue(requested[0], "row removal should have triggered the superseding error");
+        assertEquals("", panel.freshnessText());
+        assertEquals("Couldn't load board", headerText(panel));
     }
 
     // ------------------------------------------------------------------
@@ -179,6 +248,55 @@ class BingoPanelTest {
         assertTrue(status.contains("does not confirm delivery"), status);
         assertTrue(status.contains("check Discord"), status);
         assertFalse(status.toLowerCase().contains("delivered"), status);
+        // The handler did not report a dropped override, so the line must not invent one.
+        assertFalse(status.contains("was not used"), status);
+    }
+
+    /** A non-HTTPS override is dropped, and the line under the button is where the player looks. */
+    @Test
+    void theTestStatusSaysWhenTheWebhookOverrideWasNotUsed() throws Exception {
+        ItemManager itemManager = mock(ItemManager.class);
+        when(itemManager.getImage(anyInt())).thenReturn(mock(AsyncBufferedImage.class));
+        BingoPanel panel = new BingoPanel(itemManager);
+        panel.setClock(Clock.fixed(Instant.parse("2026-09-15T14:32:00Z"), ZoneOffset.UTC));
+        panel.setTestHandler(panel::noteTestOverrideUnused);
+
+        assertTrue(invokeSendTest(panel));
+        String status = panel.testStatusText();
+        assertTrue(status.contains("was not used"), status);
+        assertTrue(status.contains("Bingo Webhook Override"), status);
+        assertTrue(status.contains("Sent to Dink"), status);
+        assertTrue(status.contains("does not confirm delivery"), status);
+        assertTrue(status.contains("check Discord"), status);
+        assertFalse(status.toLowerCase().contains("delivered"), status);
+    }
+
+    /**
+     * The panel is a singleton that outlives a plugin restart, so the test line and its
+     * cooldown must not carry into the next run: a line reading "Sent to Dink at 3:42"
+     * describes a run that has ended, and an inherited cooldown starts the new run with a dead
+     * button and nothing on screen to explain it.
+     */
+    @Test
+    void restartingForgetsTheLastDinkTest() throws Exception {
+        ItemManager itemManager = mock(ItemManager.class);
+        when(itemManager.getImage(anyInt())).thenReturn(mock(AsyncBufferedImage.class));
+        BingoPanel panel = new BingoPanel(itemManager);
+        panel.setClock(Clock.fixed(Instant.parse("2026-09-15T14:32:00Z"), ZoneOffset.UTC));
+        AtomicInteger sent = new AtomicInteger();
+        panel.setTestHandler(sent::incrementAndGet);
+
+        assertTrue(invokeSendTest(panel));
+        assertTrue(panel.testStatusText().contains("Sent to Dink"), panel.testStatusText());
+
+        panel.resetTestStatus();
+        flush();
+        assertEquals("", panel.testStatusText());
+
+        // The cooldown went with it: the clock has not moved, so an inherited one would still
+        // be refusing here.
+        assertTrue(invokeSendTest(panel), "the new run inherited the previous run's cooldown");
+        assertEquals(2, sent.get());
     }
 
     /** One stray double-click should not put two tests in an organizer's channel. */
@@ -463,6 +581,99 @@ class BingoPanelTest {
      * Swing owns these components on the EDT, so the read happens there; the caller is
      * responsible for having waited out the render first.
      */
+    /**
+     * Swing renders a label or tooltip as HTML when its text starts with {@code <html>}, and
+     * every name on a board row is whatever the organizer's sheet says or whatever backend the
+     * player pasted a URL for chose to return. Swing's HTML supports {@code <img src>}, so a
+     * value that reaches a label unchanged lets the board make the client fetch a URL it
+     * picked. BingoErrors already refuses to let backend error text lead a label; these are
+     * the same strings from the same place.
+     */
+    @Test
+    void boardSuppliedNamesCannotBecomeSwingMarkup() throws Exception {
+        ItemManager itemManager = mock(ItemManager.class);
+        when(itemManager.getImage(anyInt())).thenReturn(mock(AsyncBufferedImage.class));
+        BingoPanel panel = new BingoPanel(itemManager);
+
+        String beacon = "<html><img src='http://tracker.invalid/x.png'>";
+        BingoItem option = new BingoItem(4151, beacon);
+        BingoTile open = new BingoTile("open", beacon, 1, 2, 1,
+            Collections.singletonList(option), Collections.emptyList(),
+            false, null, null, null);
+        BingoTile done = new BingoTile("done", "Finished", 1, 1, 1,
+            Collections.singletonList(new BingoItem(4152, "Whip")),
+            Collections.emptyList(), true, beacon, null, new BingoItem(4152, "Whip"));
+
+        BingoBoard board = new BingoBoard(beacon, java.util.Arrays.asList(open, done), true);
+        render(panel, board, BoardView.NAMED_TILES, false);
+
+        for (String name : rowNames(panel)) {
+            assertNoRawMarkup(name);
+        }
+        for (String tip : rowTooltips(panel)) {
+            assertNoRawMarkup(tip);
+        }
+        assertNoRawMarkup(headerText(panel));
+
+        // The item view puts the option name itself in the leading position.
+        render(panel, board, BoardView.POSSIBLE_ITEMS, false);
+        for (String name : rowNames(panel)) {
+            assertNoRawMarkup(name);
+        }
+        for (String tip : rowTooltips(panel)) {
+            assertNoRawMarkup(tip);
+        }
+    }
+
+    /**
+     * Either the text is not HTML at all, or it is an HTML label whose body is escaped. What
+     * must never appear is the board's own tag surviving into a string Swing will parse.
+     */
+    private static void assertNoRawMarkup(String text) {
+        if (text == null || !text.regionMatches(true, 0, "<html>", 0, 6)) {
+            return;
+        }
+        assertFalse(text.substring(6).toLowerCase(java.util.Locale.ROOT).contains("<img"),
+            "board text reached Swing as live markup: " + text);
+    }
+
+    private static String headerText(BingoPanel panel) throws Exception {
+        String[] text = new String[1];
+        onEdt(() -> {
+            JPanel header = (JPanel) ((BorderLayout) panel.getLayout())
+                .getLayoutComponent(BorderLayout.NORTH);
+            JPanel titles = (JPanel) ((BorderLayout) header.getLayout())
+                .getLayoutComponent(BorderLayout.CENTER);
+            text[0] = ((javax.swing.JLabel) titles.getComponent(0)).getText();
+        });
+        return text[0];
+    }
+
+    /** Every tooltip on every row, which Swing parses as HTML on the same rule as a label. */
+    private static List<String> rowTooltips(BingoPanel panel) throws Exception {
+        List<String> tips = new ArrayList<>();
+        SwingUtilities.invokeAndWait(() -> {
+            JScrollPane scrollPane = (JScrollPane) ((BorderLayout) panel.getLayout())
+                .getLayoutComponent(BorderLayout.CENTER);
+            JPanel itemList = (JPanel) scrollPane.getViewport().getView();
+            for (Component component : itemList.getComponents()) {
+                for (Component child : ((JPanel) component).getComponents()) {
+                    if (child instanceof javax.swing.JComponent) {
+                        tips.add(((javax.swing.JComponent) child).getToolTipText());
+                    }
+                }
+            }
+        });
+        return tips;
+    }
+
+    /** The row list. The caller is already on the event thread. */
+    private static JPanel itemList(BingoPanel panel) {
+        JScrollPane scrollPane = (JScrollPane) ((BorderLayout) panel.getLayout())
+            .getLayoutComponent(BorderLayout.CENTER);
+        return (JPanel) scrollPane.getViewport().getView();
+    }
+
     private static List<String> rowNames(BingoPanel panel) throws Exception {
         List<String> names = new ArrayList<>();
         SwingUtilities.invokeAndWait(() -> {
@@ -481,14 +692,7 @@ class BingoPanelTest {
         SwingUtilities.invokeAndWait(action);
     }
 
-    /**
-     * Hand the panel a board and wait for the rows to actually be on screen.
-     * <p>
-     * Waiting on the event queue is not enough. RuneLite's {@code SwingUtil.fastRemoveAll}
-     * pumps pending events as it strips the old rows, so anything queued behind a render can
-     * be run from inside it, while the previous board is half dismantled. The panel's own
-     * count of finished renders is the only thing that says the new rows are there.
-     */
+    /** Hand the panel a board and wait for the asynchronous EDT render to finish. */
     private static void render(
         BingoPanel panel,
         BingoBoard board,
@@ -745,6 +949,360 @@ class BingoPanelTest {
         assertEquals("Twisted buckler", rowName(itemList.getComponent(2)));
         // The tile itself is unclaimed, so the name can only come from the contribution.
         assertEquals("Jake", rowEast(itemList.getComponent(1)));
+    }
+
+    // ------------------------------------------------------------------
+    // system check
+    // ------------------------------------------------------------------
+
+    /**
+     * The player who has not thought to open the report is exactly the one who needs to be
+     * told that nothing is being claimed, so the headline rides on the button itself.
+     */
+    @Test
+    void theSystemCheckButtonCarriesTheHeadlineWithoutBeingOpened() throws Exception {
+        BingoPanel panel = panel();
+        assertEquals("System check", panel.systemCheckButtonText());
+
+        renderCheck(panel, readyStatus().build());
+        assertEquals("System check \u2014 ready", panel.systemCheckButtonText());
+
+        renderCheck(panel, readyStatus().dink(SystemStatus.Presence.MISSING).build());
+        assertEquals("System check \u2014 1 warning", panel.systemCheckButtonText());
+
+        renderCheck(panel, readyStatus().detectionEnabled(false).build());
+        assertEquals("System check \u2014 1 problem", panel.systemCheckButtonText());
+    }
+
+    /**
+     * The report replaces the board rather than sitting above it: the filter strip has no rows
+     * to act on while it is up, and a sidebar this narrow cannot show both.
+     */
+    @Test
+    void openingTheReportReplacesTheBoardAndPutsItBack() throws Exception {
+        BingoPanel panel = panel();
+        render(panel, new BingoBoard("Team One", tiles(), true), BoardView.NAMED_TILES, false);
+        renderCheck(panel, readyStatus().build());
+
+        Component board = center(panel);
+        assertTrue(filterBarVisible(panel));
+
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        assertTrue(panel.isShowingSystemCheck());
+        assertNotSame(board, center(panel));
+        assertEquals("Back to board", panel.systemCheckButtonText());
+        assertFalse(filterBarVisible(panel), "the strip filters tile rows, and there are none");
+
+        onEdt(() -> panel.setSystemCheckVisible(false));
+        assertFalse(panel.isShowingSystemCheck());
+        assertSame(board, center(panel), "the board comes back as it was");
+        assertTrue(filterBarVisible(panel));
+        assertEquals("System check \u2014 ready", panel.systemCheckButtonText());
+    }
+
+    /**
+     * Opening the report re-runs the checks, because a report showing what was true ten
+     * minutes ago is the problem it exists to solve. Going back to the board fetches nothing.
+     */
+    @Test
+    void openingTheReportAsksForFreshChecksAndGoingBackDoesNot() throws Exception {
+        BingoPanel panel = panel();
+        AtomicInteger runs = new AtomicInteger();
+        panel.setSystemCheckHandler(runs::incrementAndGet);
+
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        assertEquals(1, runs.get());
+
+        // Already open: the button in the report itself asks again.
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        assertEquals(2, runs.get());
+
+        onEdt(() -> panel.setSystemCheckVisible(false));
+        assertEquals(2, runs.get(), "going back to the board must not ask for anything");
+    }
+
+    /** A failing row is only useful if it says what to do, and the panel has to draw that. */
+    @Test
+    void aFailingRowIsDrawnWithItsRemedy() throws Exception {
+        BingoPanel panel = panel();
+        renderCheck(panel, readyStatus().backendUrl(BackendUrlState.UNSET).build());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+
+        List<String> text = checkRowText(panel);
+        assertTrue(text.stream().anyMatch(line -> line.contains("Not set")), text.toString());
+        assertTrue(text.stream().anyMatch(line -> line.contains("/exec")), text.toString());
+    }
+
+    /**
+     * A team name comes from the organizer's sheet and a backend reason from a deployment the
+     * player does not control. Swing renders a label that starts with {@code <html>} as markup.
+     */
+    @Test
+    void reportRowsEscapeTextTheyDidNotWrite() throws Exception {
+        BingoPanel panel = panel();
+        renderCheck(panel, readyStatus()
+            .board(new BingoBoard("<html><b>Team</b>", tiles(), true))
+            .build());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+
+        List<String> text = checkRowText(panel);
+        assertTrue(text.stream().anyMatch(line -> line.contains("&lt;html&gt;&lt;b&gt;Team")),
+            text.toString());
+        assertTrue(text.stream().noneMatch(line -> line.contains("<b>Team")), text.toString());
+    }
+
+    /**
+     * Opening the view before anything has been checked must not read as a report that found
+     * nothing wrong, and an empty panel reads exactly like one.
+     */
+    @Test
+    void theReportSaysSoBeforeAnythingHasBeenChecked() throws Exception {
+        BingoPanel panel = panel();
+        assertEquals("System check", panel.systemCheckButtonText());
+
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        List<String> text = checkRowText(panel);
+        assertTrue(text.stream().anyMatch(line -> line.contains("Nothing has been checked yet")),
+            text.toString());
+    }
+
+    /**
+     * The panel outlives a plugin restart. A button still reading "ready" would be describing
+     * a run that has ended, which is the same lie the freshness line exists to prevent.
+     */
+    @Test
+    void shuttingDownForgetsTheLastReportAndGoesBackToTheBoard() throws Exception {
+        BingoPanel panel = panel();
+        renderCheck(panel, readyStatus().build());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        assertEquals("Back to board", panel.systemCheckButtonText());
+
+        resetCheck(panel);
+
+        assertFalse(panel.isShowingSystemCheck());
+        assertEquals("System check", panel.systemCheckButtonText());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        List<String> text = checkRowText(panel);
+        assertTrue(text.stream().anyMatch(line -> line.contains("Nothing has been checked yet")),
+            text.toString());
+    }
+
+    @Test
+    void aCheckRequestedDuringRowRemovalIsTheOneThatStays() throws Exception {
+        BingoPanel panel = panel();
+        renderCheck(panel, readyStatus().build());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+
+        boolean[] requested = {false};
+        Runnable triggerNewerCheck = () -> {
+            if (requested[0]) {
+                return;
+            }
+            requested[0] = true;
+            panel.renderSystemCheck(readyStatus().build());
+        };
+        onEdt(() -> {
+            JPanel list = checkList(panel);
+            list.addContainerListener(new ContainerAdapter() {
+                @Override
+                public void componentRemoved(ContainerEvent e) {
+                    triggerNewerCheck.run();
+                }
+            });
+            list.add(new JPanel() {
+                @Override
+                public void removeNotify() {
+                    super.removeNotify();
+                    triggerNewerCheck.run();
+                }
+            }, 0);
+        });
+
+        int before = panel.checkRenderCount();
+        panel.renderSystemCheck(readyStatus().fetch(SystemStatus.Fetch.CHECKING).build());
+        awaitCheck(panel, before);
+
+        assertTrue(requested[0], "row removal should have triggered the superseding check");
+        List<String> text = checkRowText(panel);
+        assertTrue(text.stream().anyMatch(line -> line.contains("Answered")), text.toString());
+        assertTrue(text.stream().noneMatch(line -> line.contains("Contacting the backend")),
+            text.toString());
+
+        onEdt(() -> panel.setSystemCheckVisible(false));
+        assertEquals("System check \u2014 ready", panel.systemCheckButtonText());
+    }
+
+    @Test
+    void aResetRequestedDuringCheckRowRemovalIsNotOverwritten() throws Exception {
+        BingoPanel panel = panel();
+        renderCheck(panel, readyStatus().build());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+
+        boolean[] requested = {false};
+        Runnable triggerReset = () -> {
+            if (requested[0]) {
+                return;
+            }
+            requested[0] = true;
+            panel.resetSystemCheck();
+        };
+        onEdt(() -> {
+            JPanel list = checkList(panel);
+            list.addContainerListener(new ContainerAdapter() {
+                @Override
+                public void componentRemoved(ContainerEvent e) {
+                    triggerReset.run();
+                }
+            });
+            list.add(new JPanel() {
+                @Override
+                public void removeNotify() {
+                    super.removeNotify();
+                    triggerReset.run();
+                }
+            }, 0);
+        });
+
+        int before = panel.checkRenderCount();
+        panel.renderSystemCheck(readyStatus().fetch(SystemStatus.Fetch.CHECKING).build());
+        awaitCheck(panel, before);
+
+        assertTrue(requested[0], "row removal should have triggered the reset");
+        assertFalse(panel.isShowingSystemCheck());
+        assertEquals("System check", panel.systemCheckButtonText());
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        List<String> text = checkRowText(panel);
+        assertTrue(text.stream().anyMatch(line -> line.contains("Nothing has been checked yet")),
+            text.toString());
+    }
+
+    @Test
+    void aScreenRequestedDuringFilterRedrawIsTheOneThatStays() throws Exception {
+        BingoPanel panel = panel();
+        panel.markRefreshSucceeded();
+        BingoBoard board = new BingoBoard("Team One", tiles(), true);
+        render(panel, board, BoardView.NAMED_TILES, false);
+
+        boolean[] requested = {false};
+        Runnable triggerLoadError = () -> {
+            if (requested[0]) {
+                return;
+            }
+            requested[0] = true;
+            panel.renderLoadError("bad_token");
+        };
+        onEdt(() -> {
+            JPanel list = itemList(panel);
+            list.addContainerListener(new ContainerAdapter() {
+                @Override
+                public void componentRemoved(ContainerEvent e) {
+                    triggerLoadError.run();
+                }
+            });
+            list.add(new JPanel() {
+                @Override
+                public void removeNotify() {
+                    super.removeNotify();
+                    triggerLoadError.run();
+                }
+            }, 0);
+        });
+
+        int before = panel.renderCount();
+        onEdt(() -> panel.setSearch("whip"));
+        awaitRender(panel, before);
+
+        assertTrue(requested[0], "row removal should have triggered the superseding error");
+        assertEquals("", panel.freshnessText());
+        assertEquals("Couldn't load board", headerText(panel));
+    }
+
+    private static JPanel checkList(BingoPanel panel) {
+        JScrollPane pane = (JScrollPane) ((BorderLayout) panel.getLayout())
+            .getLayoutComponent(BorderLayout.CENTER);
+        return (JPanel) pane.getViewport().getView();
+    }
+
+    /** A status with everything working, for tests to break one thing at a time. */
+    private static SystemStatus.Builder readyStatus() {
+        return SystemStatus.builder()
+            .backendUrl(BackendUrlState.OK)
+            .tokenSet(true)
+            .loggedIn(true)
+            .rsn("Jake")
+            .fetch(SystemStatus.Fetch.LOADED)
+            .board(new BingoBoard("Team One", tiles(), true))
+            .detectionEnabled(true)
+            .dink(SystemStatus.Presence.RUNNING)
+            .lootTracker(SystemStatus.Presence.RUNNING);
+    }
+
+    /** Hand the panel a status and wait for the asynchronous EDT render to finish. */
+    private static void renderCheck(BingoPanel panel, SystemStatus status) throws Exception {
+        int before = panel.checkRenderCount();
+        panel.renderSystemCheck(status);
+        awaitCheck(panel, before);
+    }
+
+    private static void resetCheck(BingoPanel panel) throws Exception {
+        int before = panel.checkRenderCount();
+        panel.resetSystemCheck();
+        awaitCheck(panel, before);
+    }
+
+    private static void awaitCheck(BingoPanel panel, int before) throws Exception {
+        long deadline = System.currentTimeMillis() + 10_000;
+        int last = -1;
+        while (System.currentTimeMillis() < deadline) {
+            int now = panel.checkRenderCount();
+            if (now > before && now == last) {
+                return;
+            }
+            last = now;
+            flush();
+            Thread.sleep(1);
+        }
+        throw new AssertionError("the report never rendered");
+    }
+
+    private static Component center(BingoPanel panel) throws Exception {
+        Component[] found = new Component[1];
+        onEdt(() -> found[0] = ((BorderLayout) panel.getLayout())
+            .getLayoutComponent(BorderLayout.CENTER));
+        return found[0];
+    }
+
+    private static boolean filterBarVisible(BingoPanel panel) throws Exception {
+        boolean[] visible = new boolean[1];
+        onEdt(() -> {
+            JPanel header = (JPanel) ((BorderLayout) panel.getLayout())
+                .getLayoutComponent(BorderLayout.NORTH);
+            visible[0] = ((BorderLayout) header.getLayout())
+                .getLayoutComponent(BorderLayout.SOUTH).isVisible();
+        });
+        return visible[0];
+    }
+
+    /** Every line of the report as a player reads it, remedies included. */
+    private static List<String> checkRowText(BingoPanel panel) throws Exception {
+        List<String> lines = new ArrayList<>();
+        onEdt(() -> {
+            JScrollPane pane = (JScrollPane) ((BorderLayout) panel.getLayout())
+                .getLayoutComponent(BorderLayout.CENTER);
+            JPanel list = (JPanel) pane.getViewport().getView();
+            for (Component component : list.getComponents()) {
+                if (!(component instanceof JPanel)) {
+                    continue;
+                }
+                JPanel row = (JPanel) component;
+                for (Component child : row.getComponents()) {
+                    if (child instanceof javax.swing.JLabel) {
+                        lines.add(((javax.swing.JLabel) child).getText());
+                    }
+                }
+            }
+        });
+        return lines;
     }
 
     private static String rowName(Component component) {

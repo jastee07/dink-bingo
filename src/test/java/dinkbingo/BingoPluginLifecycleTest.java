@@ -8,20 +8,30 @@ import net.runelite.client.callback.ClientThread;
 import net.runelite.client.chat.ChatMessageManager;
 import net.runelite.client.chat.QueuedMessage;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.plugins.Plugin;
+import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.ui.ClientToolbar;
 import net.runelite.client.ui.overlay.OverlayManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
@@ -29,6 +39,9 @@ import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -62,6 +75,8 @@ class BingoPluginLifecycleTest {
     @Mock
     private BingoPanel panel;
     @Mock
+    private PluginManager pluginManager;
+    @Mock
     private OverlayManager overlayManager;
     @Mock
     private BingoVerificationOverlay verificationOverlay;
@@ -82,9 +97,11 @@ class BingoPluginLifecycleTest {
         inject("detector", detector);
         inject("announcer", announcer);
         inject("panel", panel);
+        inject("pluginManager", pluginManager);
         inject("overlayManager", overlayManager);
         inject("verificationOverlay", verificationOverlay);
 
+        when(pluginManager.getPlugins()).thenReturn(Collections.emptyList());
         when(config.refreshMinutes()).thenReturn(5);
         when(config.boardView()).thenReturn(BoardView.NAMED_TILES);
         when(bingoClient.isConfigured()).thenReturn(true);
@@ -97,6 +114,33 @@ class BingoPluginLifecycleTest {
             invocation.<Runnable>getArgument(0).run();
             return null;
         }).when(clientThread).invokeLater(any(Runnable.class));
+    }
+
+    /**
+     * A board fetch that fails by throwing rather than by completing its future must still
+     * release the in-flight marker.
+     * <p>
+     * The marker is what coalesces concurrent refreshes, so a throw that left it set would
+     * make every later refresh -- the timer, the Refresh button, a login, a config change --
+     * decide a fetch was already outstanding and do nothing. The board would stop updating
+     * for the rest of the session with nothing on screen to say so.
+     */
+    @Test
+    void aFetchThatThrowsDoesNotWedgeEveryLaterRefresh() throws Exception {
+        when(bingoClient.fetchBoard("Jake"))
+            .thenThrow(new IllegalStateException("client blew up"))
+            .thenReturn(CompletableFuture.completedFuture(BoardResult.of(board("Team One"))));
+
+        plugin.startUp();
+
+        // The throw was reported as a failed round trip rather than swallowed.
+        verify(panel, atLeastOnce()).renderLoadError();
+
+        // The next refresh must actually reach the client instead of coalescing into a
+        // pending flag behind a marker nothing will clear.
+        plugin.refreshBoard();
+        verify(bingoClient, times(2)).fetchBoard("Jake");
+        verify(panel, atLeastOnce()).markRefreshSucceeded();
     }
 
     /**
@@ -164,6 +208,82 @@ class BingoPluginLifecycleTest {
         verify(detector).setBoard(current);
         verify(panel, never()).render(stale, true, BoardView.NAMED_TILES, false);
         verify(panel).render(current, true, BoardView.NAMED_TILES, false);
+    }
+
+    /**
+     * The race the coalescing test above cannot reach: the older completion has already been
+     * accepted and is writing its outcome when a newer refresh is requested on another thread.
+     * The newer outcome must be the last one written, whichever thread gets there first.
+     */
+    @Test
+    void aRefreshRequestedWhileAnOlderOneIsApplyingIsTheOneThatStays() throws Exception {
+        BingoBoard older = board("Older Team");
+        BingoBoard newer = board("Newer Team");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(older)),
+            CompletableFuture.completedFuture(BoardResult.of(newer)));
+        Thread racer = raceWhileApplying(older, () -> plugin.refreshBoard());
+
+        plugin.startUp();
+        join(racer);
+
+        InOrder order = inOrder(detector, panel);
+        order.verify(detector).setBoard(older);
+        order.verify(panel).render(older, true, BoardView.NAMED_TILES, false);
+        order.verify(detector).setBoard(newer);
+        order.verify(panel).markRefreshSucceeded();
+        order.verify(panel).render(newer, true, BoardView.NAMED_TILES, false);
+        order.verify(panel, never()).markRefreshSucceeded();
+    }
+
+    /** A board from before a logout must not come back over the reset the logout performed. */
+    @Test
+    void aLogoutWhileABoardIsApplyingLeavesNoBoardBehind() throws Exception {
+        BingoBoard older = board("Older Team");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(older)));
+        GameStateChanged loggedOut = new GameStateChanged();
+        loggedOut.setGameState(GameState.LOGIN_SCREEN);
+        Thread racer = raceWhileApplying(older, () -> plugin.onGameStateChanged(loggedOut));
+
+        plugin.startUp();
+        join(racer);
+
+        InOrder order = inOrder(detector, panel);
+        order.verify(detector).setBoard(older);
+        order.verify(panel).markRefreshSucceeded();
+        order.verify(panel).render(older, true, BoardView.NAMED_TILES, false);
+        order.verify(detector).reset();
+        order.verify(panel).resetFreshness();
+
+        // With no board held, a view change has nothing to redraw.
+        plugin.onConfigChanged(configChanged("boardView"));
+        verify(panel, times(1)).render(older, true, BoardView.NAMED_TILES, false);
+    }
+
+    /**
+     * Runs {@code work} on another thread from inside the write of {@code applying}, and lets
+     * the write continue only once that thread has either finished or is waiting its turn.
+     */
+    private Thread raceWhileApplying(BingoBoard applying, Runnable work) {
+        Thread racer = new Thread(work, "refresh-racer");
+        racer.setDaemon(true);
+        doAnswer(invocation -> {
+            racer.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (racer.getState() != Thread.State.BLOCKED
+                && racer.getState() != Thread.State.TERMINATED) {
+                assertTrue(System.nanoTime() < deadline, "the racing thread never settled");
+                Thread.sleep(1);
+            }
+            return null;
+        }).when(detector).setBoard(applying);
+        return racer;
+    }
+
+    private static void join(Thread racer) throws InterruptedException {
+        racer.join(TimeUnit.SECONDS.toMillis(10));
+        assertEquals(Thread.State.TERMINATED, racer.getState());
     }
 
     @Test
@@ -260,6 +380,25 @@ class BingoPluginLifecycleTest {
         verify(detector, never()).setDetectionEnabled(false);
         verify(panel, never()).renderStale(any(), anyBoolean(), any(), anyBoolean(), anyString());
         verify(panel, never()).renderLoadError();
+    }
+
+    /**
+     * A busy backend is temporary, not a refusal of this client. Suspending detection for it
+     * would silently skip drops until the next successful refresh.
+     */
+    @Test
+    void aBusyBackendAfterASuccessfulLoadKeepsClaiming() throws Exception {
+        BingoBoard board = board("Current Team");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board)),
+            CompletableFuture.completedFuture(BoardResult.rejected("lock_timeout")));
+
+        plugin.startUp();
+        plugin.refreshBoard();
+
+        verify(detector, never()).setDetectionEnabled(false);
+        verify(panel, never()).renderStale(any(), anyBoolean(), any(), anyBoolean(), anyString());
+        verify(panel).markRefreshFailed();
     }
 
     /** Recovery is ordinary: the next good board replaces the warning and resumes claiming. */
@@ -376,6 +515,59 @@ class BingoPluginLifecycleTest {
         verify(panel, times(1)).markRefreshSucceeded();
     }
 
+    /**
+     * A hop does not apply the fetch already in flight: the generation moved on when the next
+     * refresh found nobody logged in. Once that response is dropped, the report has to leave
+     * CHECKING, because nothing is fetching anymore.
+     */
+    @Test
+    void aDroppedRefreshWhileLoggedOutDoesNotStayChecking() throws Exception {
+        CompletableFuture<BoardResult> pending = new CompletableFuture<>();
+        when(bingoClient.fetchBoard("Jake")).thenReturn(pending);
+
+        plugin.startUp();
+        assertEquals(SystemStatus.Fetch.CHECKING, lastStatus().getFetch());
+
+        when(client.getGameState()).thenReturn(GameState.HOPPING);
+        plugin.refreshBoard();
+        pending.complete(BoardResult.of(board("Stale Team")));
+
+        assertEquals(SystemStatus.Fetch.NOT_CHECKED, lastStatus().getFetch());
+        verify(panel, never()).render(any(), anyBoolean(), any(), anyBoolean());
+        verify(detector, never()).setBoard(any());
+        verify(bingoClient, times(1)).fetchBoard("Jake");
+    }
+
+    /**
+     * The same drop after a board has loaded restores the verdict that board earned. The late
+     * response is not a new refusal, and it must not keep the report on CHECKING either.
+     */
+    @Test
+    void aDroppedRefreshKeepsTheVerdictTheBoardAlreadyEarned() throws Exception {
+        CompletableFuture<BoardResult> pending = new CompletableFuture<>();
+        BingoBoard loaded = board("Current Team");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(loaded)),
+            pending);
+
+        plugin.startUp();
+        assertEquals(SystemStatus.Fetch.LOADED, lastStatus().getFetch());
+
+        plugin.refreshBoard();
+        assertEquals(SystemStatus.Fetch.CHECKING, lastStatus().getFetch());
+        // Still logged in, so this coalesces behind the fetch above and is run when it ends.
+        plugin.refreshBoard();
+        when(client.getGameState()).thenReturn(GameState.HOPPING);
+        pending.complete(BoardResult.rejected("bad_token"));
+
+        assertEquals(SystemStatus.Fetch.LOADED, lastStatus().getFetch());
+        assertNull(lastStatus().getBackendError());
+        verify(bingoClient, times(2)).fetchBoard("Jake");
+        verify(panel, times(1)).markRefreshSucceeded();
+        verify(detector, never()).setDetectionEnabled(false);
+        verify(panel, never()).renderStale(any(), anyBoolean(), any(), anyBoolean(), anyString());
+    }
+
     @Test
     void aCompletionAfterShutdownRecordsNothing() throws Exception {
         CompletableFuture<BoardResult> pending = new CompletableFuture<>();
@@ -459,6 +651,46 @@ class BingoPluginLifecycleTest {
         assertTrue(message.contains("check Discord"), message);
     }
 
+    /**
+     * A non-HTTPS or unparseable override is not sent. The test still posts, because Dink's
+     * own webhook is what will be used, and the status line is what says the override was not.
+     */
+    @Test
+    void anUnusableWebhookOverrideIsReportedAndNamedOnTheTestLine() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Current Team"))));
+        when(config.bingoWebhook()).thenReturn("not a url");
+
+        plugin.startUp();
+        assertEquals(SystemStatus.WebhookOverride.IGNORED, lastStatus().getWebhookOverride());
+
+        runTestHandler();
+
+        verify(panel).noteTestOverrideUnused();
+        verify(announcer).announceTest();
+        verify(bingoClient, never()).submitClaim(any());
+    }
+
+    /** An empty field, and a valid HTTPS one, both leave the test line unchanged. */
+    @Test
+    void anEmptyOrHttpsOverrideDoesNotSayTheOverrideWasDropped() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Current Team"))));
+        when(config.bingoWebhook()).thenReturn("  ");
+
+        plugin.startUp();
+        assertEquals(SystemStatus.WebhookOverride.UNSET, lastStatus().getWebhookOverride());
+        runTestHandler();
+
+        when(config.bingoWebhook()).thenReturn("https://discord.com/api/webhooks/a/b");
+        plugin.onConfigChanged(configChanged("bingoWebhook"));
+        assertEquals(SystemStatus.WebhookOverride.SET, lastStatus().getWebhookOverride());
+        runTestHandler();
+
+        verify(panel, never()).noteTestOverrideUnused();
+        verify(announcer, times(2)).announceTest();
+    }
+
     /** A test queued after the plugin stopped has nothing left to announce. */
     @Test
     void theDinkTestIsIgnoredAfterShutdown() throws Exception {
@@ -471,6 +703,51 @@ class BingoPluginLifecycleTest {
         testHandler.run();
 
         verify(announcer, never()).announceTest();
+        verify(chatMessageManager, never()).queue(any());
+    }
+
+    /**
+     * Dink reads the client on the thread that delivered the external message. The button
+     * runs on the event dispatch thread, so the post has to be the runnable handed to the
+     * client thread, not work done by the handler that queued it.
+     */
+    @Test
+    void theDinkTestIsPostedOnTheClientThread() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Current Team"))));
+
+        plugin.startUp();
+
+        List<Runnable> queued = new ArrayList<>();
+        doAnswer(invocation -> {
+            queued.add(invocation.getArgument(0));
+            return null;
+        }).when(clientThread).invokeLater(any(Runnable.class));
+
+        AtomicReference<Thread> postedOn = new AtomicReference<>();
+        doAnswer(invocation -> {
+            postedOn.set(Thread.currentThread());
+            return null;
+        }).when(announcer).announceTest();
+
+        Thread caller = Thread.currentThread();
+        runTestHandler();
+
+        verify(announcer, never()).announceTest();
+        verify(chatMessageManager, never()).queue(any());
+        assertEquals(1, queued.size(), "the test hops to the client thread exactly once");
+
+        Thread client = new Thread(queued.get(0), "client-thread");
+        client.start();
+        client.join();
+
+        verify(announcer).announceTest();
+        assertNotSame(caller, postedOn.get());
+        assertEquals("client-thread", postedOn.get().getName());
+
+        ArgumentCaptor<QueuedMessage> captor = ArgumentCaptor.forClass(QueuedMessage.class);
+        verify(chatMessageManager).queue(captor.capture());
+        assertTrue(captor.getValue().getRuneLiteFormattedMessage().contains("handed to Dink"));
     }
 
     private void runTestHandler() {
@@ -494,6 +771,141 @@ class BingoPluginLifecycleTest {
         event.setGroup(BingoConfig.GROUP);
         event.setKey(key);
         return event;
+    }
+
+    // ------------------------------------------------------------------
+    // readiness report
+    // ------------------------------------------------------------------
+
+    /**
+     * The report is a read. It reuses the ordinary board fetch and nothing else, so pressing
+     * it can no more change a tile than pressing Refresh can.
+     */
+    @Test
+    void runningTheChecksOnlyReadsTheBoard() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One"))));
+        when(config.eventToken()).thenReturn("token");
+        when(bingoClient.backendUrlState()).thenReturn(BackendUrlState.OK);
+        when(detector.isDetectionEnabled()).thenReturn(true);
+
+        plugin.startUp();
+        ArgumentCaptor<Runnable> handler = ArgumentCaptor.forClass(Runnable.class);
+        verify(panel).setSystemCheckHandler(handler.capture());
+
+        handler.getValue().run();
+
+        verify(bingoClient, never()).submitClaim(any());
+        verify(panel, atLeastOnce()).renderSystemCheck(any(SystemStatus.class));
+    }
+
+    /**
+     * The whole point of the view: an organizer rotates the token mid-event, every drop stops
+     * counting, and the report has to name the token rather than leave the player guessing at
+     * their connection.
+     */
+    @Test
+    void aRejectedRefreshIsReportedAsTheTokenAndNotAsAConnectionProblem() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.rejected("bad_token")));
+        when(config.eventToken()).thenReturn("token");
+        when(bingoClient.backendUrlState()).thenReturn(BackendUrlState.OK);
+
+        plugin.startUp();
+
+        SystemStatus status = lastStatus();
+        assertEquals(SystemStatus.Fetch.REJECTED, status.getFetch());
+        assertEquals("bad_token", status.getBackendError());
+
+        SystemCheck check = SystemCheck.evaluate(status);
+        assertEquals(SystemCheck.State.FAILED, rowState(check, "Event token"));
+        // The round trip worked, so the connection is not what to go and look at.
+        assertEquals(SystemCheck.State.READY, rowState(check, "Backend"));
+    }
+
+    /**
+     * A new backend or token is a different event. Carrying the old verdict forward would
+     * report the previous event's setup as this one's, which is worse than saying nothing.
+     */
+    @Test
+    void pointingAtANewEventForgetsWhatTheOldOneProved() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.rejected("bad_token")),
+            CompletableFuture.completedFuture(BoardResult.unreachable()));
+        when(config.eventToken()).thenReturn("token");
+        when(bingoClient.backendUrlState()).thenReturn(BackendUrlState.OK);
+
+        plugin.startUp();
+        assertEquals("bad_token", lastStatus().getBackendError());
+
+        when(bingoClient.isConfigured()).thenReturn(false);
+        plugin.onConfigChanged(configChanged("backendUrl"));
+
+        SystemStatus status = lastStatus();
+        assertEquals(SystemStatus.Fetch.NOT_CHECKED, status.getFetch());
+        assertNull(status.getBackendError());
+        assertNull(status.getBoard());
+    }
+
+    /**
+     * The plugin is itself called "Bingo with Dink Notifications", so anything matching Dink
+     * by substring finds this plugin and reports a Dink that is not installed as running.
+     */
+    @Test
+    void theDinkCheckDoesNotMatchThisPluginsOwnName() throws Exception {
+        Plugin self = mock(Plugin.class);
+        when(self.getName()).thenReturn("Bingo with Dink Notifications");
+        doReturn(Collections.singletonList(self)).when(pluginManager).getPlugins();
+        when(pluginManager.isPluginEnabled(self)).thenReturn(true);
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One"))));
+
+        plugin.startUp();
+
+        assertEquals(SystemStatus.Presence.MISSING, lastStatus().getDink());
+    }
+
+    /** A plugin list that cannot be read is admitted to rather than guessed at. */
+    @Test
+    void anUnreadablePluginListIsReportedAsUnknown() throws Exception {
+        doThrow(new IllegalStateException("not ready")).when(pluginManager).getPlugins();
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One"))));
+
+        plugin.startUp();
+
+        assertEquals(SystemStatus.Presence.UNKNOWN, lastStatus().getDink());
+        assertEquals(SystemStatus.Presence.UNKNOWN, lastStatus().getLootTracker());
+    }
+
+    /** The panel outlives a restart, so the previous run's verdict must not survive it. */
+    @Test
+    void shuttingDownForgetsTheReport() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One"))));
+
+        plugin.startUp();
+        plugin.shutDown();
+
+        verify(panel).resetSystemCheck();
+        // Wired on start-up and cleared on shutdown, so the button cannot reach a plugin that
+        // is no longer running.
+        verify(panel, times(2)).setSystemCheckHandler(any(Runnable.class));
+    }
+
+    private SystemStatus lastStatus() {
+        ArgumentCaptor<SystemStatus> captor = ArgumentCaptor.forClass(SystemStatus.class);
+        verify(panel, atLeastOnce()).renderSystemCheck(captor.capture());
+        return captor.getValue();
+    }
+
+    private static SystemCheck.State rowState(SystemCheck check, String name) {
+        for (SystemCheck.Row row : check.getRows()) {
+            if (row.getName().equals(name)) {
+                return row.getState();
+            }
+        }
+        throw new AssertionError("No row named " + name);
     }
 
     private static BingoBoard board(String team) {

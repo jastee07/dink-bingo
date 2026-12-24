@@ -1,6 +1,7 @@
 # Bingo with Dink Notifications backend (Google Sheet + Apps Script)
 
-The spreadsheet is the single source of truth for the board. The plugin never decides
+The spreadsheet is the single authority on board state. It records what clients report and does
+not verify that a drop happened. The plugin never decides
 whether a tile is complete — it asks, and announces each accepted `progress` contribution
 and the final `claimed` contribution.
 
@@ -10,7 +11,10 @@ and the final `claimed` contribution.
 2. **Extensions → Apps Script**, delete the placeholder, paste [`Code.gs`](Code.gs), save.
 3. Run `setupSheet` once from the editor (approve the permission prompt). This creates the
    `Items`, `Teams`, `Claims`, `Attempts`, `Audit`, `Config`, and `Leaderboard` tabs and generates a
-   `token` and `admin_token`.
+   `token` and `admin_token`. Every `tile_id` column is formatted as plain text, so a tile id
+   like `007` stays `007` instead of becoming `7` and no longer matching its `Items` row.
+   Re-running `setupSheet` later is safe: it never rewrites a header row and never touches a
+   tab that already has data.
 4. Fill in `Items` using
    `tile_id`, `tile_name`, `item_id`, `item_name`, `points`, `required_count`, `notes`.
    Each accepted item is a row. Alternatives share a tile id/name, points, and required count.
@@ -44,7 +48,8 @@ and the final `claimed` contribution.
 
    The backend does not post to Discord. Announcements come from each player's client through
    Dink, because only the client can screenshot the drop.
-6. **Deploy → New deployment → Web app**, *Execute as* **Me**, *Who has access* **Anyone**.
+6. Run `validateEvent` and fix anything it reports. See [Checking an event](#checking-an-event).
+7. **Deploy → New deployment → Web app**, *Execute as* **Me**, *Who has access* **Anyone**.
    Copy the `/exec` URL.
 
 Keep the spreadsheet organizer-only. Give participants the `/exec` URL and player `token`,
@@ -65,6 +70,62 @@ formula-only changes, run `refreshLeaderboard`.
 
 Re-deploy (**Deploy → Manage deployments → Edit → Version: New**) after any script edit;
 the `/exec` URL stays the same.
+
+## Checking an event
+
+Run `validateEvent` from the Apps Script editor before the smoke tests, before you deploy, and
+after any large edit. Requests stop at the first problem they meet; this checks everything in one
+run and lists each problem with its sheet, row, field, and fix on a `Validation` tab. The dialog
+and the top of the tab say `READY` or `NOT READY`.
+
+| Tab | Checked |
+| --- | --- |
+| All | Tabs and columns are present and in order |
+| `Items` | Blank or malformed cells, repeated item ids, rows of one tile that disagree, more required items than options |
+| `Teams` | Repeated players, half-filled rows, team names that differ only in case or spacing |
+| `Claims` | Tiles, items, and teams that no longer exist, repeated contributions and claim ids |
+| `Config` | Missing, malformed, short, or shared tokens, unreadable or reversed event dates, retired settings |
+| `Leaderboard` | Missing or broken formulas |
+
+An **error** makes requests fail or gives wrong results. A **warning** does not stop the event but
+deserves a look. The function writes only to the `Validation` tab and never puts a token or webhook
+URL there. It cannot check the deployment itself, which is what the smoke tests are for.
+
+## Starting a new event
+
+To reuse a sheet, run `startNewEvent` from the Apps Script editor once the old event is over. A
+confirmation opens in the spreadsheet; type `NEW EVENT` to continue.
+
+**Before you run it:** the `Leaderboard` is calculated from the live tabs, so it empties too. If you
+want to keep the final standings or the old board, use **File → Make a copy** first. Do not run it
+during an event: it disconnects every player.
+
+It then:
+
+1. Checks that the tabs and columns are intact, and stops if they are not.
+2. Copies `Claims`, `Attempts`, and `Audit` to tabs named like `Claims 2026-01-20 12.00.00`, and
+   compares each copy with the original. A tab with no rows is skipped.
+3. Replaces `token` and `admin_token`.
+4. Waits about ten seconds, so a claim already in progress with the old token cannot reach the new
+   event.
+5. Clears the rows of the three live tabs, keeping headers and formats.
+6. Blanks `event_start` and `event_end`, and refreshes the `Leaderboard`.
+
+`Items` and `Teams` are not changed. If a step up to and including the copies fails, nothing has
+changed and the old tokens still work. If a later step fails, the message names the archive tabs;
+run `startNewEvent` again before giving anyone a token. Running it twice is safe, but it replaces
+the tokens each time.
+
+**Afterwards:**
+
+1. Update `Items` and `Teams`.
+2. Set `event_start` and `event_end`. While they are blank, the event is open to anyone who has
+   the new token.
+3. Run `validateEvent`.
+4. Send players the new `token` from `Config`. The `/exec` URL is the same and you do not need to
+   deploy again.
+
+Both functions work only from the Apps Script editor. The web app cannot reach them.
 
 ## Endpoints
 
@@ -209,11 +270,15 @@ For every existing sheet using the original one-item schema:
 3. Confirm the `Attempts` tab now exists; `upgradeGroupedTiles` creates it. Until it does,
    the backend still decides claims correctly but terminal rejections are not replayed, so a
    retry after a lost response can return a different answer.
-4. Run `scrubLegacySensitiveData` if the sheet received pre-security-hardening claims.
-5. Replace both `token` and `admin_token` if that security scrub was needed.
-6. Give participants only the current player token.
-7. Delete the retired `account_hash` column from `Claims` if you no longer want the empty
-   legacy column.
+4. Run `setupSheet` once as well if the sheet's `Attempts` tab was created by an earlier
+   `setupSheet` rather than by `upgradeGroupedTiles`. Only that combination left the tab's
+   `tile_id` column unformatted, where a tile id with a leading zero is stored as a number.
+   Re-running is safe and changes nothing else.
+5. Run `scrubLegacySensitiveData` if the sheet received pre-security-hardening claims.
+6. Replace both `token` and `admin_token` if that security scrub was needed.
+7. Give participants only the current player token.
+8. Delete the retired `account_hash` column from `Claims` if it is there. New rows are written by
+   position, so leaving it puts `progress_after` and `completed_tile` under the wrong headers.
 8. Delete the `announce_from_backend` and `discord_webhook` rows from `Config` if they are
    present. The backend no longer reads either one, and leaving a live webhook URL sitting in
    the sheet is a credential you are not using. Rotate that webhook in Discord if it was ever
@@ -224,8 +289,8 @@ For every existing sheet using the original one-item schema:
    The `/exec` URL stays the same.
 
 `Attempts` grows by at most one row per rejected drop, so it stays far smaller than `Claims`
-for a normal event. Clear its data rows (keep the header) when you reuse the sheet for another
-event; leaving them only risks an old claim id colliding with a new one.
+for a normal event. [`startNewEvent`](#starting-a-new-event) archives and clears it with `Claims`
+when you reuse the sheet for another event.
 
 Before raising `required_count` on a previously used tile, verify the existing contribution
 rows represent distinct item ids and reconcile any legacy conflicts. Always keep the same
@@ -267,7 +332,14 @@ sidebar, and the plugin keeps retrying, so a claim in flight during the repair s
 
 The player `token` is a shared event credential. Every participant needs it, so it stops
 drive-by posts but not a determined participant. The `/exec` URL alone does not authorize a
-board lookup or claim. The mitigations are visibility and reversibility:
+board lookup or claim.
+
+A `Claims` row without a matching Dink screenshot is not proof of a drop: any token holder can
+send a claim for any rostered RSN, and the backend cannot check that the loot happened. See
+[what a claim proves](../README.md#what-a-claim-proves). Stronger verification codes are tracked
+in [#50](https://github.com/jastee07/dink-bingo/issues/50).
+
+The mitigations are visibility and reversibility:
 
 - `Audit` records operational claim/unclaim fields but allowlists out tokens and webhook URLs.
 - `Attempts` records terminal rejections against their claim id so retries are stable. It
@@ -275,9 +347,11 @@ board lookup or claim. The mitigations are visibility and reversibility:
 - `Claims` records each distinct contribution's logical tile, actual item, normalized RSN,
   source, claim id, progress-after value, completion flag, and timestamp; it does not receive
   a RuneLite account hash.
+- Request strings are stored as text. A `source`, `claimId`, `itemName`, or `rsn` that starts
+  with `=`, `+`, `-`, or `@` cannot run as a formula in this spreadsheet.
 - `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
-- The backend holds no webhook and makes no outbound requests. Discord delivery belongs
-  entirely to each player's own Dink configuration.
+- The backend makes no outbound requests.
+  [Webhook storage](../SECURITY.md#credential-boundaries).
 
 ### Unauthenticated traffic
 

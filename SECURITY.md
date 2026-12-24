@@ -13,8 +13,7 @@ Include the affected version or commit, reproduction steps, and the impact you o
 
 - The event token is a shared participant credential. Give it only to event participants.
 - The admin token is organizer-only and must never be shared with participants.
-- Discord webhooks remain in the organizer-owned Sheet or the individual player's secret
-  RuneLite/Dink configuration.
+- Store Discord webhooks in the player's secret Dink configuration or the Bingo Webhook Override. The backend holds no webhook. Delete a retired `discord_webhook` row and rotate that URL, as described in [Upgrading an existing sheet](backend/README.md#upgrading-an-existing-sheet).
 - Players should receive only the deployed `/exec` URL and event token. Do not share access
   to the organizer's editable spreadsheet.
 - Hiding the `Config` tab is cosmetic and is not a security boundary.
