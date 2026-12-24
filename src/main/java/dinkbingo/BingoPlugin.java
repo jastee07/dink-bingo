@@ -19,6 +19,7 @@ import net.runelite.client.eventbus.Subscribe;
 import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.events.NpcLootReceived;
 import net.runelite.client.events.PlayerLootReceived;
+import net.runelite.client.events.ProfileChanged;
 import net.runelite.client.events.ServerNpcLoot;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
@@ -35,6 +36,8 @@ import org.jetbrains.annotations.Nullable;
 import javax.inject.Inject;
 import java.awt.Color;
 import java.awt.image.BufferedImage;
+import java.time.Instant;
+import java.util.Collections;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
@@ -51,6 +54,9 @@ public class BingoPlugin extends Plugin {
     /** A detached panel handler, for shutdown. */
     private static final Runnable NOTHING = () -> {
     };
+
+    /** A claim answered within this time is announced as an ordinary one. */
+    private static final long PROMPT_CLAIM_MS = TimeUnit.MINUTES.toMillis(2);
 
     @Inject
     private Client client;
@@ -77,6 +83,9 @@ public class BingoPlugin extends Plugin {
     private BingoDetector detector;
 
     @Inject
+    private PendingClaims pendingClaims;
+
+    @Inject
     private BingoAnnouncer announcer;
 
     @Inject
@@ -93,6 +102,7 @@ public class BingoPlugin extends Plugin {
 
     private NavigationButton navButton;
     private ScheduledFuture<?> refreshTask;
+    private ScheduledFuture<?> retryTask;
     private final AtomicLong lifecycleGeneration = new AtomicLong();
     private final AtomicLong refreshGeneration = new AtomicLong();
     private final Object refreshStateLock = new Object();
@@ -133,6 +143,13 @@ public class BingoPlugin extends Plugin {
      */
     private SystemStatus.Fetch fetchStateBeforeCheck = SystemStatus.Fetch.NOT_CHECKED;
 
+    /**
+     * The last event a board named. Kept through a logout, unlike the board, so an event that
+     * changed in the meantime is still noticed. Guarded by {@link #refreshStateLock}.
+     */
+    @Nullable
+    private String lastEventId;
+
     /** The backend's raw reason for the last refusal, or null. */
     @Nullable
     private volatile String lastBackendError;
@@ -152,8 +169,10 @@ public class BingoPlugin extends Plugin {
             refreshPending = false;
         }
         forgetBoard();
-        detector.setClaimListener(this::onClaimResolved);
-        detector.setClaimUnresolvedListener(this::onClaimUnresolved);
+        detector.setClaimListener(this::onClaimOutcome);
+        panel.setPendingClaimHandlers(this::refreshNow, pendingClaims::discard);
+        pendingClaims.setChangeListener(() -> panel.renderPendingClaims(pendingClaims::snapshot));
+        pendingClaims.load();
         overlayManager.add(verificationOverlay);
 
         BufferedImage icon = ImageUtil.loadImageResource(getClass(), "/bingo_icon.png");
@@ -165,7 +184,7 @@ public class BingoPlugin extends Plugin {
             .build();
         clientToolbar.addNavigation(navButton);
 
-        panel.setRefreshHandler(this::refreshBoard);
+        panel.setRefreshHandler(this::refreshNow);
         panel.setTestHandler(this::sendDinkTest);
         panel.setSystemCheckHandler(this::runSystemCheck);
         // The panel outlives a plugin restart, so filters from the previous run would
@@ -178,6 +197,7 @@ public class BingoPlugin extends Plugin {
         }
 
         scheduleRefresh();
+        retryTask = executor.scheduleWithFixedDelay(this::retryWaitingClaims, 1, 1, TimeUnit.MINUTES);
         refreshBoard();
     }
 
@@ -193,6 +213,10 @@ public class BingoPlugin extends Plugin {
             refreshTask.cancel(false);
             refreshTask = null;
         }
+        if (retryTask != null) {
+            retryTask.cancel(false);
+            retryTask = null;
+        }
         if (navButton != null) {
             clientToolbar.removeNavigation(navButton);
         }
@@ -203,11 +227,15 @@ public class BingoPlugin extends Plugin {
         panel.setRefreshHandler(NOTHING);
         panel.setTestHandler(NOTHING);
         panel.setSystemCheckHandler(NOTHING);
-        detector.setClaimListener((response, source) -> {
-        });
-        detector.setClaimUnresolvedListener(itemName -> {
+        detector.setClaimListener(outcome -> {
         });
         detector.reset();
+        // Claims without an answer stay saved, and the next run sends them again.
+        pendingClaims.release();
+        pendingClaims.setChangeListener(NOTHING);
+        panel.setPendingClaimHandlers(NOTHING, claimId -> {
+        });
+        panel.renderPendingClaims(Collections::emptyList);
         // The panel outlives a plugin restart, so anything it still shows would be describing
         // a run that has ended: when the board last loaded, how ready the setup was, and when
         // a Dink test was last handed over.
@@ -230,6 +258,19 @@ public class BingoPlugin extends Plugin {
         long minutes = Math.max(1, config.refreshMinutes());
         refreshTask = executor.scheduleWithFixedDelay(
             this::refreshBoard, minutes, minutes, TimeUnit.MINUTES);
+    }
+
+    /** The player pressed Refresh or Retry now, so waiting claims do not wait any longer. */
+    private void refreshNow() {
+        pendingClaims.retrySoon();
+        refreshBoard();
+    }
+
+    /** Claims are only sent after a board loads, so a retry that is due starts with one. */
+    private void retryWaitingClaims() {
+        if (pendingClaims.isRetryDue()) {
+            refreshBoard();
+        }
     }
 
     void refreshBoard() {
@@ -276,7 +317,7 @@ public class BingoPlugin extends Plugin {
         publishSystemStatus();
         try {
             bingoClient.fetchBoard(rsn).whenComplete((result, error) ->
-                finishRefresh(key, result, error));
+                finishRefresh(key, rsn, result, error));
         } catch (RuntimeException e) {
             // The client is expected to surface every failure as a completed future, but the
             // in-flight key must not depend on that. A throw here would leave the key set with
@@ -286,11 +327,13 @@ public class BingoPlugin extends Plugin {
             // for the rest of the session. BingoDetector guards its own in-flight marker the
             // same way and for the same reason.
             log.warn("Bingo board fetch was not submitted", e);
-            finishRefresh(key, null, e);
+            finishRefresh(key, rsn, null, e);
         }
     }
 
-    private void finishRefresh(RefreshKey key, BoardResult result, Throwable error) {
+    private void finishRefresh(
+        RefreshKey key, String rsn, @Nullable BoardResult result, @Nullable Throwable error
+    ) {
         boolean followUp;
         boolean apply;
         boolean restored = false;
@@ -324,6 +367,14 @@ public class BingoPlugin extends Plugin {
         if (apply || restored) {
             publishSystemStatus();
         }
+        if (apply) {
+            BingoBoard board = result == null ? null : result.getBoard();
+            if (board == null) {
+                pendingClaims.boardFailed();
+            } else if (board.isConfigured()) {
+                pendingClaims.retry(rsn, board.getEvent(), this::onClaimOutcome);
+            }
+        }
         if (followUp) {
             refreshBoard();
         }
@@ -337,10 +388,24 @@ public class BingoPlugin extends Plugin {
     private void applyOutcome(@Nullable BoardResult result, @Nullable Throwable error) {
         if (error == null && result != null && result.isSuccess()) {
             BingoBoard board = result.getBoard();
+            if (board.getEvent().differsFrom(lastEventId)) {
+                // The organizer started a new event on the same URL. Nothing concluded from
+                // the old one applies: resolved markers would block its drops, a claim still
+                // in flight belongs to it, and a leftover search would hide the new board.
+                log.debug("The backend is serving a different bingo event");
+                detector.reset();
+                pendingClaims.release();
+                panel.clearFilters();
+                panel.resetFreshness();
+            }
+            if (board.getEvent().getId() != null) {
+                lastEventId = board.getEvent().getId();
+            }
             currentBoard = board;
             boardLoaded = true;
             fetchState = SystemStatus.Fetch.LOADED;
             lastBackendError = null;
+            verificationOverlay.showEvent(board.getEvent(), false);
             // Re-enables detection if an earlier refusal suspended it.
             detector.setBoard(board);
             // Only reached for a lifecycle-current refresh, so a stale completion from an
@@ -354,6 +419,9 @@ public class BingoPlugin extends Plugin {
             fetchState = backendError != null
                 ? SystemStatus.Fetch.REJECTED : SystemStatus.Fetch.UNREACHABLE;
             lastBackendError = backendError;
+            if (boardLoaded) {
+                verificationOverlay.showEvent(currentBoard.getEvent(), true);
+            }
             boolean busy = BingoErrors.isBusy(backendError);
             if (backendError != null && !busy) {
                 // An explicit refusal -- a rotated token, a redeployed script, a broken
@@ -414,6 +482,7 @@ public class BingoPlugin extends Plugin {
         } else if (event.getGameState() == GameState.LOGIN_SCREEN) {
             refreshGeneration.incrementAndGet();
             resetBoardState();
+            pendingClaims.release();
             renderLoadingIfConfigured();
             publishSystemStatus();
         }
@@ -429,6 +498,7 @@ public class BingoPlugin extends Plugin {
         }
         if ("backendUrl".equals(event.getKey()) || "eventToken".equals(event.getKey())) {
             resetBoardState();
+            pendingClaims.connectionChanged();
             // A different backend or token is a different event. A search left over from the
             // old board would present the new one as empty.
             panel.clearFilters();
@@ -443,6 +513,17 @@ public class BingoPlugin extends Plugin {
             // move with the setting rather than wait for the next board fetch.
             publishSystemStatus();
         }
+    }
+
+    /** The other profile has its own settings and its own saved claims. */
+    @Subscribe
+    public void onProfileChanged(ProfileChanged event) {
+        resetBoardState();
+        pendingClaims.load();
+        panel.clearFilters();
+        renderLoadingIfConfigured();
+        scheduleRefresh();
+        refreshBoard();
     }
 
     private void renderBoard(BingoBoard board, boolean configured) {
@@ -473,6 +554,7 @@ public class BingoPlugin extends Plugin {
             lastBackendError = null;
             fetchState = SystemStatus.Fetch.NOT_CHECKED;
             fetchStateBeforeCheck = SystemStatus.Fetch.NOT_CHECKED;
+            verificationOverlay.clearEvent();
         }
     }
 
@@ -695,15 +777,35 @@ public class BingoPlugin extends Plugin {
     // claim results
     // ------------------------------------------------------------------
 
-    private void onClaimResolved(ClaimResponse response, String source) {
-        if (response == null) {
-            return;
-        }
-        onClientThread(() -> handleClaimResolved(response, source));
+    private void onClaimOutcome(ClaimOutcome outcome) {
+        onClientThread(() -> handleClaimOutcome(outcome));
     }
 
-    private void handleClaimResolved(ClaimResponse response, String source) {
-        announcer.announce(response, source);
+    private void handleClaimOutcome(ClaimOutcome outcome) {
+        PendingClaim claim = outcome.getClaim();
+        ClaimResponse response = outcome.getResponse();
+        if (!outcome.isDecided()) {
+            // Said once. The sidebar shows the claim for as long as it waits.
+            if (claim.getAttempts() == 0 && config.chatMessageOnClaim()) {
+                sendChatMessage(describeUndecided(outcome));
+            }
+            if (response != null) {
+                // The backend answered, so a board load can say what is wrong with it.
+                refreshBoard();
+            }
+            return;
+        }
+
+        Player local = client.getLocalPlayer();
+        if (local == null || !claim.isFor(local.getName())) {
+            // The player left before the answer could be announced. It is asked for again, and
+            // answered the same way, when they are back.
+            pendingClaims.putBack(claim.getClaimId());
+            return;
+        }
+
+        announcer.announce(response, claim.getSource(), delayedDropTime(claim, response));
+        pendingClaims.settle(claim.getClaimId());
 
         if (config.chatMessageOnClaim()) {
             sendChatMessage(describe(response));
@@ -712,6 +814,31 @@ public class BingoPlugin extends Plugin {
         // Re-fetch so the panel and the remaining set reflect the new state, including any
         // tiles teammates claimed while we were busy.
         refreshBoard();
+    }
+
+    private static String describeUndecided(ClaimOutcome outcome) {
+        return describeFailure(outcome) + (outcome.isPictureSaved()
+            ? " A picture of the drop is in your RuneLite screenshots, under "
+                + DropPictures.FOLDER + "." : "");
+    }
+
+    private static String describeFailure(ClaimOutcome outcome) {
+        ClaimResponse response = outcome.getResponse();
+        String item = outcome.getClaim().getItemName();
+        if (outcome.isHeld()) {
+            return BingoErrors.describeHeldClaim(item,
+                response == null ? null : BingoErrors.code(response.getError()));
+        }
+        return response == null ? BingoErrors.describeUnresolvedClaim(item)
+            : BingoErrors.describeClaimError(response.getError());
+    }
+
+    /** The drop time when a screenshot taken now may no longer show the drop, else null. */
+    @Nullable
+    private static Instant delayedDropTime(PendingClaim claim, ClaimResponse response) {
+        long delay = System.currentTimeMillis() - claim.getDroppedAt();
+        return response.isLate() || delay > PROMPT_CLAIM_MS
+            ? Instant.ofEpochMilli(claim.getDroppedAt()) : null;
     }
 
     private String describe(ClaimResponse response) {
@@ -744,21 +871,6 @@ public class BingoPlugin extends Plugin {
                 // wording is shared with the sidebar so the two cannot drift apart.
                 return BingoErrors.describeClaimError(response.getError());
         }
-    }
-
-    /**
-     * No usable response ever arrived for a submitted claim.
-     * <p>
-     * The drop stays unresolved, so a later drop of the same item will try again, but the
-     * player was previously told nothing at all. Deliberately not announced: the sheet never
-     * recorded anything, so there is nothing to put in Discord.
-     */
-    private void onClaimUnresolved(String itemName) {
-        onClientThread(() -> {
-            if (config.chatMessageOnClaim()) {
-                sendChatMessage(BingoErrors.describeUnresolvedClaim(itemName));
-            }
-        });
     }
 
     private void sendChatMessage(String message) {

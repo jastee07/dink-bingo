@@ -15,6 +15,7 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 import org.slf4j.LoggerFactory;
 
+import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 
@@ -64,6 +65,41 @@ class BingoAnnouncerTest {
         assertEquals(true, data.get("imageRequested"));
         assertEquals("https://static.runelite.net/cache/item/icon/4151.png", data.get("thumbnail"));
         assertTrue(String.valueOf(data.get("text")).contains("%ITEM%"));
+    }
+
+    /** Dink takes the picture when it is told, so a late post must not pass for a live one. */
+    @Test
+    void aLateClaimIsLabelledWithItsDropTimeAndStillAsksForAScreenshot() {
+        ClaimResponse late = claim(BingoResponses.CLAIMED);
+        late.setLate(true);
+
+        announcer.announce(late, "Abyssal demon", Instant.parse("2026-01-10T16:58:30Z"));
+
+        Map<String, Object> data = capture().getData();
+        assertEquals("Bingo tile completed (late claim)", data.get("title"));
+        assertEquals(true, data.get("imageRequested"));
+        String fields = String.valueOf(data.get("fields"));
+        assertTrue(fields.contains("2026-01-10 16:58 UTC"), fields);
+        assertTrue(fields.contains("after the event ended"), fields);
+        assertTrue(fields.contains("not at the drop"), fields);
+
+        // A current backend words it in the organizer's time zone.
+        late.setDropTime("2026-01-10 11:58 EST");
+        announcer.announce(late, "Abyssal demon", Instant.parse("2026-01-10T16:58:30Z"));
+        ArgumentCaptor<PluginMessage> posts = ArgumentCaptor.forClass(PluginMessage.class);
+        verify(eventBus, times(2)).post(posts.capture());
+        fields = String.valueOf(posts.getValue().getData().get("fields"));
+        assertTrue(fields.contains("2026-01-10 11:58 EST"), fields);
+        assertFalse(fields.contains("UTC"), fields);
+    }
+
+    @Test
+    void aClaimRecoveredDuringTheEventIsDelayedRatherThanLate() {
+        announcer.announce(claim(BingoResponses.PROGRESS), "x", Instant.parse("2026-01-10T16:58:30Z"));
+
+        Map<String, Object> data = capture().getData();
+        assertEquals("Bingo tile progress (delayed claim)", data.get("title"));
+        assertFalse(String.valueOf(data.get("fields")).contains("event ended"));
     }
 
     @Test

@@ -10,6 +10,7 @@ import javax.inject.Inject;
 import javax.inject.Singleton;
 import javax.swing.BorderFactory;
 import javax.swing.BoxLayout;
+import javax.swing.ButtonGroup;
 import javax.swing.JButton;
 import javax.swing.JCheckBox;
 import javax.swing.JComboBox;
@@ -19,6 +20,7 @@ import javax.swing.JOptionPane;
 import javax.swing.JPanel;
 import javax.swing.JScrollPane;
 import javax.swing.JTextField;
+import javax.swing.JToggleButton;
 import javax.swing.ScrollPaneConstants;
 import javax.swing.SwingUtilities;
 import javax.swing.Timer;
@@ -30,20 +32,26 @@ import java.awt.Color;
 import java.awt.Dimension;
 import java.awt.GridBagConstraints;
 import java.awt.GridBagLayout;
+import java.awt.GridLayout;
+import java.awt.Insets;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.time.format.FormatStyle;
 import java.util.ArrayList;
+import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 
 /**
  * Side panel showing the team's board: which tiles are still open, and who took the rest.
@@ -102,6 +110,11 @@ public class BingoPanel extends PluginPanel {
         .withLocale(Locale.getDefault())
         .withZone(ZoneId.systemDefault());
 
+    /** Spells out the day as well, because an event runs for longer than one. */
+    private final DateTimeFormatter dayFormat = DateTimeFormatter
+        .ofPattern("MMM d", Locale.getDefault())
+        .withZone(ZoneId.systemDefault());
+
     private enum Freshness { UNKNOWN, REFRESHING, UPDATED, FAILED, REJECTED }
     private final JPanel itemsPanel = new JPanel();
     private final JScrollPane itemsScrollPane = new JScrollPane(
@@ -112,6 +125,7 @@ public class BingoPanel extends PluginPanel {
     private final JButton refreshButton = new JButton("Refresh");
     private final JButton testButton = new JButton("Test Dink");
     private final JLabel testStatusLabel = new JLabel();
+    private final PendingClaimsView pendingClaimsView = new PendingClaimsView();
 
     /**
      * The readiness report, and the button that swaps it in for the board.
@@ -148,6 +162,14 @@ public class BingoPanel extends PluginPanel {
      * the strip is hidden while it is up without forgetting what the board asked for.
      */
     private boolean filterBarWanted;
+
+    /**
+     * Which view of the last board is on screen. EDT-owned. Every view is drawn by the same
+     * render from the same snapshot, so none of them can be newer or older than the header.
+     */
+    private PanelSection section = PanelSection.TILES;
+    private final Map<PanelSection, JToggleButton> sectionTabs = new EnumMap<>(PanelSection.class);
+    private final JPanel sectionBar = new JPanel(new GridLayout(1, 0, 4, 0));
 
     /**
      * Local view controls. They narrow and reorder what is on screen and nothing else: a tile
@@ -253,6 +275,7 @@ public class BingoPanel extends PluginPanel {
         testStatusLabel.setForeground(ColorScheme.MEDIUM_GRAY_COLOR);
         testStatusLabel.setVisible(false);
 
+        header.add(buildSectionBar(), BorderLayout.NORTH);
         header.add(titles, BorderLayout.CENTER);
         header.add(refreshButton, BorderLayout.EAST);
         header.add(buildFilterBar(), BorderLayout.SOUTH);
@@ -289,6 +312,7 @@ public class BingoPanel extends PluginPanel {
         buttons.add(testButton, BorderLayout.CENTER);
         footer.add(buttons, BorderLayout.NORTH);
         footer.add(testStatusLabel, BorderLayout.CENTER);
+        footer.add(pendingClaimsView, BorderLayout.SOUTH);
 
         itemsPanel.setLayout(new GridBagLayout());
         itemsPanel.setBackground(ColorScheme.DARK_GRAY_COLOR);
@@ -312,6 +336,64 @@ public class BingoPanel extends PluginPanel {
 
     public void setSystemCheckHandler(Runnable handler) {
         this.systemCheckHandler = handler;
+    }
+
+    /** One tab per {@link PanelSection}. Hidden until there is a board for them to show. */
+    private JPanel buildSectionBar() {
+        sectionBar.setBackground(ColorScheme.DARK_GRAY_COLOR);
+        sectionBar.setBorder(BorderFactory.createEmptyBorder(0, 0, 8, 0));
+        ButtonGroup group = new ButtonGroup();
+        for (PanelSection each : PanelSection.values()) {
+            JToggleButton tab = new JToggleButton(each.toString(), each == section);
+            tab.setFocusPainted(false);
+            tab.setFont(FontManager.getRunescapeSmallFont());
+            tab.setMargin(new Insets(2, 2, 2, 2));
+            tab.addActionListener(e -> showSection(each));
+            group.add(tab);
+            sectionTabs.put(each, tab);
+            sectionBar.add(tab);
+        }
+        sectionBar.setVisible(false);
+        return sectionBar;
+    }
+
+    /** Switch views. Redraws the board already loaded; it never fetches one. */
+    void showSection(PanelSection next) {
+        if (section == next) {
+            return;
+        }
+        section = next;
+        sectionTabs.get(next).setSelected(true);
+        redrawLastBoard();
+        itemsScrollPane.getVerticalScrollBar().setValue(0);
+    }
+
+    /**
+     * Draw the last board again for a change of view. EDT only.
+     * <p>
+     * Runs as part of the newest requested screen instead of claiming a generation of its own.
+     * A newer board may already be queued behind this event, and a new generation would discard
+     * it and leave the old rows up until the next refresh.
+     */
+    private void redrawLastBoard() {
+        if (showingBoard) {
+            renderOnEdt(renderGeneration.get(), lastBoard, lastConfigured,
+                lastBoardView, lastHideCompletedTiles);
+        }
+    }
+
+    public void setPendingClaimHandlers(Runnable retry, Consumer<String> discard) {
+        pendingClaimsView.setHandlers(retry, discard);
+    }
+
+    /**
+     * Redraw the claims that have no answer yet. Safe to call from any thread.
+     * <p>
+     * Takes the source rather than a list, and reads it when it draws, so two updates that arrive
+     * out of order both show the latest state.
+     */
+    public void renderPendingClaims(Supplier<List<PendingClaims.Item>> items) {
+        SwingUtilities.invokeLater(() -> pendingClaimsView.show(items.get()));
     }
 
     /**
@@ -442,10 +524,7 @@ public class BingoPanel extends PluginPanel {
         }
         updateFiltersToggle();
         clearFiltersButton.setEnabled(currentFilter().isActive());
-        if (showingBoard) {
-            renderOnEdt(renderGeneration.incrementAndGet(), lastBoard, lastConfigured,
-                lastBoardView, lastHideCompletedTiles);
-        }
+        redrawLastBoard();
     }
 
     /**
@@ -660,9 +739,13 @@ public class BingoPanel extends PluginPanel {
         updateFilterBarVisibility();
     }
 
-    /** The strip filters tile rows, and there are none on screen while the report is up. */
+    /**
+     * The strip filters tile rows, so it goes when the report or another view replaces them.
+     * The tabs only need a board, which is what {@link #filterBarWanted} says there is.
+     */
     private void updateFilterBarVisibility() {
-        filterBar.setVisible(filterBarWanted && !showingCheck);
+        filterBar.setVisible(filterBarWanted && !showingCheck && section == PanelSection.TILES);
+        sectionBar.setVisible(filterBarWanted && !showingCheck);
     }
 
     /**
@@ -981,6 +1064,25 @@ public class BingoPanel extends PluginPanel {
         updateFreshnessLabel();
 
         setFilterBarWanted(true);
+        RowSink rows = new RowSink(itemsPanel);
+        if (section == PanelSection.ACTIVITY) {
+            addActivityRows(rows, board.getActivity());
+        } else if (section == PanelSection.STANDINGS) {
+            addStandingsRows(rows, board.getStandings());
+        } else {
+            addBoardRows(rows, board, boardView, hideCompletedTiles);
+        }
+
+        refreshItemsPanel();
+        renderCount++;
+    }
+
+    private void addBoardRows(
+        RowSink rows,
+        BingoBoard board,
+        BoardView boardView,
+        boolean hideCompletedTiles
+    ) {
         updateFiltersToggle();
         BoardFilter filter = currentFilter();
 
@@ -990,7 +1092,6 @@ public class BingoPanel extends PluginPanel {
         // against is the same object either way, so nothing here can change what is claimable.
         List<BingoTile> tiles = filter.apply(board);
 
-        RowSink rows = new RowSink(itemsPanel);
         if (boardView == BoardView.POSSIBLE_ITEMS) {
             addOptionRows(rows, tiles, filter, hideCompletedTiles);
         } else {
@@ -1005,9 +1106,131 @@ public class BingoPanel extends PluginPanel {
                 rows.add(buildEmptyRow(emptyState));
             }
         }
+    }
 
-        refreshItemsPanel();
-        renderCount++;
+    /**
+     * The team's newest contributions, in the order the backend sent them.
+     * <p>
+     * A backend that sent no list and a team that has contributed nothing are different
+     * answers, so each says which it is.
+     */
+    private void addActivityRows(RowSink rows, @Nullable List<TeamActivity> activity) {
+        if (activity == null) {
+            emptyState = "Recent activity is unavailable. This event's backend is an older "
+                + "version that does not send it.";
+        } else if (activity.isEmpty()) {
+            emptyState = "Your team has no recorded contributions yet.";
+        } else {
+            for (TeamActivity entry : activity) {
+                rows.add(buildActivityRow(entry));
+            }
+            return;
+        }
+        rows.add(buildEmptyRow(emptyState));
+    }
+
+    /**
+     * What dropped, which tile it went to, and who got it when. Finishing a tile differs from
+     * advancing one in words as well as colour.
+     */
+    private JPanel buildActivityRow(TeamActivity entry) {
+        JPanel row = itemRowPanel();
+        row.add(itemIcon(entry.getItemId()), BorderLayout.WEST);
+
+        Color state = entry.isCompleted()
+            ? ColorScheme.PROGRESS_COMPLETE_COLOR : ColorScheme.PROGRESS_INPROGRESS_COLOR;
+        String tile = (entry.isCompleted() ? "Completed " : "Toward ") + entry.getTileName();
+        String who = entry.getClaimedBy() == null ? "Unknown player" : entry.getClaimedBy();
+        String when = formatContributionTime(entry.getClaimedAt());
+
+        JPanel lines = new JPanel(new GridLayout(0, 1));
+        lines.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+        lines.add(smallLabel(boardText(entry.getItemName()), OPEN_COLOR));
+        lines.add(smallLabel(boardText(tile), state));
+        lines.add(smallLabel(boardText(who + ", " + when), ColorScheme.LIGHT_GRAY_COLOR));
+        row.add(lines, BorderLayout.CENTER);
+        row.add(smallLabel(entry.getProgress() + "/" + entry.getRequired(), state),
+            BorderLayout.EAST);
+
+        // The sidebar is narrow enough to cut any of the lines short.
+        String tooltip = boardText(entry.getItemName() + ". " + tile + ". " + who + ", " + when);
+        row.setToolTipText(tooltip);
+        return row;
+    }
+
+    /** Where the player's team stands, then every team in the order the backend ranked them. */
+    private void addStandingsRows(RowSink rows, @Nullable TeamStandings standings) {
+        if (standings == null) {
+            emptyState = "Standings are unavailable. This event's backend is an older version "
+                + "that does not send them.";
+            rows.add(buildEmptyRow(emptyState));
+            return;
+        }
+        String summary = standingsSummary(standings);
+        if (!summary.isEmpty()) {
+            rows.add(buildEmptyRow(summary));
+        }
+        for (TeamStandings.Row row : standings.getRows()) {
+            rows.add(buildStandingRow(row));
+        }
+        int hidden = standings.getTeamCount() - standings.getRows().size();
+        if (hidden > 0) {
+            rows.add(buildEmptyRow(hidden + " more " + (hidden == 1 ? "team is" : "teams are")
+                + " not listed."));
+        }
+    }
+
+    private static String standingsSummary(TeamStandings standings) {
+        for (TeamStandings.Row own : standings.getRows()) {
+            if (!own.isYours()) {
+                continue;
+            }
+            long sharing = standings.getRows().stream()
+                .filter(row -> row.getRank() == own.getRank()).count();
+            return "Your team is " + (sharing > 1 ? "tied for #" : "#") + own.getRank()
+                + " of " + standings.getTeamCount() + ".";
+        }
+        return "";
+    }
+
+    /** The player's own team is named in words as well as coloured. */
+    private static JPanel buildStandingRow(TeamStandings.Row standing) {
+        JPanel row = itemRowPanel();
+        Color color = standing.isYours() ? ColorScheme.PROGRESS_COMPLETE_COLOR : OPEN_COLOR;
+
+        JLabel rank = smallLabel("#" + standing.getRank(), color);
+        rank.setPreferredSize(new Dimension(28, rank.getPreferredSize().height));
+        row.add(rank, BorderLayout.WEST);
+
+        JPanel lines = new JPanel(new GridLayout(0, 1));
+        lines.setBackground(ColorScheme.DARKER_GRAY_COLOR);
+        lines.add(smallLabel(boardText(standing.getTeam()), color));
+        lines.add(smallLabel((standing.isYours() ? "Your team: " : "")
+            + standing.getCompleted() + " done, " + standing.getRemaining() + " left",
+            ColorScheme.LIGHT_GRAY_COLOR));
+        row.add(lines, BorderLayout.CENTER);
+        row.add(smallLabel(standing.getPoints() + (standing.getPoints() == 1 ? " pt" : " pts"),
+            color), BorderLayout.EAST);
+
+        row.setToolTipText(boardText(standing.getTeam()));
+        return row;
+    }
+
+    /** The time alone for today, and the day as well for anything older. */
+    private String formatContributionTime(@Nullable String claimedAt) {
+        if (claimedAt == null) {
+            return "time not recorded";
+        }
+        try {
+            Instant at = Instant.parse(claimedAt);
+            String day = dayFormat.format(at);
+            String time = timeFormat.format(at);
+            boolean today = Duration.between(at, clock.instant()).abs().toHours() < 24
+                && day.equals(dayFormat.format(clock.instant()));
+            return today ? time : day + " " + time;
+        } catch (DateTimeParseException e) {
+            return "time not recorded";
+        }
     }
 
     /** One row per tile, which is the view a player watches during an event. */
@@ -1373,7 +1596,7 @@ public class BingoPanel extends PluginPanel {
      * means rendering as HTML, so the text is escaped here rather than at each call site --
      * most of these strings come from the organizer's sheet or the backend.
      */
-    private static JLabel wrappingLabel(String text, Color foreground) {
+    static JLabel wrappingLabel(String text, Color foreground) {
         return smallLabel("<html><body style='width:100%'>" + escape(text) + "</body></html>",
             foreground);
     }

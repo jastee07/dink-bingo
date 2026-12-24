@@ -110,7 +110,7 @@ board fetch, so running it cannot claim a tile, change the board, or write to th
 | Backend URL | Whether one is set, parses, and uses HTTPS. The URL itself is never shown |
 | Backend | Whether the round trip works at all — a refusal still counts as reachable |
 | Event token | Whether the backend accepted it |
-| Backend version | Whether the deployment understands this client's requests |
+| Backend version | Whether the deployment and this plugin understand each other, and which one to update if not |
 | RuneScape name | The name the backend is asked about |
 | Team | The team the `Teams` tab resolved, or that your name is not on it |
 | Event | Open or closed |
@@ -126,6 +126,30 @@ arriving in the channel is, which is what **Test Dink** below it is for.
 
 The headline rides on the button itself, so `System check — 1 problem` is visible from the
 board without opening anything.
+
+### When the backend cannot be reached
+
+A drop is saved on your computer before it is sent, so an outage or a closed client does not lose it.
+If the first tries fail, the sidebar shows a line such as `1 claim awaiting sync`. Open it
+to see each drop, when it happened, and why it is waiting. The plugin retries after a board loads: as
+soon as a lost connection returns, otherwise after 1 minute and then at growing intervals up to 15.
+**Retry now** and **Refresh** do not wait. **Discard** asks first, then gives up on that drop.
+
+A retry is always the same claim, so a drop the sheet already recorded is never counted twice.
+
+- A claim is only sent for the character that got the drop, and only to the event it belongs to.
+- A drop from before the event ended still counts if it arrives within the organizer's
+  [late claim period](backend/README.md#late-claims), 24 hours by default.
+- A claim accepted after a delay is announced with its original drop time and labelled. **Its
+  screenshot is taken when the claim is accepted, so it may not show the drop.** Dink takes a picture
+  when it is told to announce something and cannot be given an earlier one. The plugin therefore also
+  takes one at the drop and, if the claim has to wait, saves it on your computer in RuneLite's
+  screenshots folder under `Bingo drops`. It is not sent anywhere; show it to the organizer if they
+  ask. Turning off **Send Screenshot** turns this off too, and logging out within a few seconds of the
+  drop can lose the picture, though not the claim.
+- Up to 25 claims are kept. RuneLite writes its settings to disk periodically and when it closes, so
+  a crash right after a drop can still lose it.
+- With a backend too old to identify its events, claims are kept only until RuneLite closes.
 
 ### Finding a tile on a long board
 
@@ -145,10 +169,51 @@ Board order is the default, and every other order is a stable sort over it, so t
 same points stay in the order the organizer arranged them. The filters apply the same way in
 both board views, and they survive a refresh, so narrowing the list to one boss does not get
 thrown away every few minutes. Changing the **Backend URL** or **Event Token** is a different
-event, and clears them.
+event, and clears them. So does the organizer starting a new event on the same URL.
 
 When filters hide everything, the sidebar says so rather than showing an empty list, and the
 strip reads `Filters — on` even while it is folded away.
+
+### Recent activity
+
+The **Activity** tab above the team summary lists your team's 15 newest contributions, newest
+first. It comes with the ordinary board refresh, so it is exactly as current as the tiles.
+
+Each row shows:
+
+- the item, with its icon
+- the tile it counted toward, as `Toward` for progress or `Completed` for the item that finished it
+- the player credited
+- when the sheet recorded it, in your own time zone
+- the tile's progress at that point, such as `1/2`
+
+An item the organizer has unclaimed disappears, and the remaining rows are renumbered to match the
+tile. The list never includes claim ids, loot sources, rejected claims, or anything from the
+`Audit` or `Config` tabs.
+
+The backend picks the team from the `Teams` tab, and a client cannot ask for another one. That is
+not a privacy boundary: the event token is shared, and a player name is not proof of identity, so
+treat this list as visible to everyone who has the token.
+
+If the tab says recent activity is unavailable, the event's backend is older than this feature and
+the organizer needs to [deploy the current `Code.gs`](backend/README.md#setup). Everything else
+keeps working.
+
+### Standings
+
+The **Standings** tab ranks every team on the `Teams` tab by points, with completed and remaining
+tiles, and marks yours. It also comes with the board refresh.
+
+- A tile's points count only once your team has contributed enough items to complete it. Partial
+  progress is worth nothing.
+- Teams with equal points share a rank, whatever their tile counts, and the next rank is skipped:
+  1, 2, 2, 4. Tied teams are listed by name.
+- The totals come from the same `Items` and `Claims` data that decides claims, and match the
+  sheet's `Leaderboard` tab, which stays available for spectators.
+
+Everyone with the event token can see every team's name and totals. No player names, tiles, or items
+of other teams are included. If the tab says standings are unavailable, the backend needs updating,
+as for recent activity.
 
 ### Testing the Dink handoff
 
@@ -176,7 +241,7 @@ drop. It is rate limited to one test every 30 seconds.
 | Include PK Loot | off | Whether items taken from other players can claim a tile |
 | Send Screenshot | on | Asks Dink to attach proof; Dink's own *Send Image* policy can still override |
 | Show Verification Overlay | off | Keeps the current local date, time, time zone, and bingo code visible in the game view |
-| Bingo Verification Code | *(blank)* | Organizer-provided code displayed in the overlay; update it for each bingo |
+| Verification Code (old backends) | *(blank)* | Only used when the event's backend is too old to supply the code; ignored otherwise |
 | Bingo Webhook Override | *(blank)* | Send claims to a specific Discord webhook instead of Dink's default. A value that is not HTTPS is ignored, and **System check** says so. Setting it asks for confirmation, because screenshots and your RSN are sent to that Discord URL via Dink. |
 | Progress Message | see config | Used for every distinct item accepted before completion |
 | Completion Message | see config | Used when a contribution reaches the tile threshold |
@@ -189,14 +254,14 @@ using **Send Screenshot** and **Bingo Webhook Override** exactly as a real claim
 
 ### Screenshot verification overlay
 
-Enable **Show Verification Overlay** and enter the organizer-provided **Bingo Verification
-Code** before the event. The overlay remains visible in the game view and shows the player's
-current local date, time, time zone, and event code, so Dink includes them in screenshots.
-Change the code whenever the organizer starts a new bingo. A blank code is shown as
-`Not configured` rather than being silently omitted.
+Enable **Show Verification Overlay** before the event. The overlay remains visible in the game view
+and shows the player's current local date, time, time zone, and event code, so Dink includes them in
+screenshots. The code comes from `verification_code` on the organizer's `Config` tab, so every player
+sees the same one and nobody types it. A blank code is shown as `Not configured`, and a code whose
+board could not be refreshed is marked as not current.
 
-The overlay is a coordination aid and is not tamper-proof: the code comes from the player's own
-settings and the time from their own computer.
+The overlay is a coordination aid and is not tamper-proof: a screenshot can be edited, and the time
+comes from the player's own computer.
 
 ## How detection works
 
@@ -215,8 +280,8 @@ including the dependency on the Loot Tracker plugin for non-NPC loot.
 Item ids are canonicalized (`ItemManager#canonicalize`) before matching, so noted, placeholder
 and equipped variants all resolve to the id on your board.
 
-Two safeguards keep the audit log clean: an in-flight set (RuneLite fires two events for some
-NPC kills) and resolved item/tile sets. A partial K-of-N response resolves only the contributed
+Three safeguards keep the audit log clean: an in-flight set (RuneLite fires two events for some
+NPC kills), the queue of claims without an answer, and resolved item/tile sets. A partial K-of-N response resolves only the contributed
 item, so a different accepted option can still advance the tile; completion resolves the whole
 tile. Each board refresh reconciles that local state with the authoritative Sheet, including
 organizer unclaims.
@@ -262,7 +327,11 @@ use **End sessions** in RuneScape account settings.
 4. A later unused option returns `duplicate` because the tile is complete.
 5. Interrupt a response after the Sheet commits → the same `claimId` replay returns the
    original result and the running client sends one Dink request.
-6. Admin unclaim one item → progress decreases; unclaim without `item_id` → all contributions
+6. Block the backend, get a drop, and restart the client → the sidebar shows the waiting claim.
+   Unblock it → one `Claims` row, and one post labelled with the original drop time.
+7. Set `event_end` between that drop and its delivery → the row has `late_drop_at` and the post says
+   *late claim*.
+8. Admin unclaim one item → progress decreases; unclaim without `item_id` → all contributions
    are removed and the tile fully reopens after refresh.
 
 ### A note on `mavenLocal()`
@@ -279,8 +348,14 @@ The event token is a shared participant credential. Every player needs it; the `
 alone does not authorize board access or claims. It stops drive-by posts but not a determined
 participant. The mitigations are visibility and reversibility:
 
-- Board lookup sends the player's RSN and event token to the organizer's Apps Script.
-- Contributions additionally send item id/name, loot source, and a random claim id.
+- Board lookup sends the player's RSN and event token to the organizer's Apps Script. It returns
+  the team's board, its [recent activity](#recent-activity), and every team's
+  [standing](#standings).
+- Contributions additionally send item id/name, loot source, a random claim id, the time of the
+  drop, and the event id the backend gave the board. Both requests carry the message version.
+- Until the backend answers, a claim is saved in the RuneLite profile: RSN, item, loot source, drop
+  time, claim id, event id, and how often it was tried. Never the event token or backend URL. If you
+  sync that profile, RuneLite syncs these with it.
 - No RuneLite account hash is collected.
 - `Audit` stores only allowlisted operational fields; tokens and webhook URLs are redacted.
 - Request strings are stored as text. A loot source, claim id, item name, or RSN starting
@@ -300,8 +375,8 @@ to check that the loot happened.
 The Dink screenshot is the evidence. If prizes or rankings matter, match each `Claims` row to its
 Discord post, and ask the player about any row that has none. A missing post is not proof of
 cheating either: Dink may be misconfigured, or the client may have closed before the post went out.
-The verification code in a screenshot helps you match it to the event, but players enter it
-themselves. A code supplied by the backend is tracked in [#50](https://github.com/jastee07/dink-bingo/issues/50).
+The verification code in a screenshot helps you match it to the event, but every player can see it
+and a screenshot can be edited.
 
 For a friendly clan event this is the right trade-off. If you need more, move the backend off
 Apps Script and issue per-player tokens.
@@ -317,8 +392,10 @@ See [SECURITY.md](SECURITY.md) for private vulnerability reporting and credentia
   warning. **Event Token** is a secret setting. The usual destination is the organizer's
   Apps Script `/exec` URL. The client accepts any configured HTTPS URL and allows plain HTTP
   on `localhost`, `127.0.0.1`, and `::1` for local development. A board POST sends the
-  `board` action, RSN, and event token. A claim POST sends RSN, event token, canonical item
-  ID, item name, loot source, and a random claim ID that stays the same on retries.
+  `board` action, RSN, event token, and message version. A claim POST sends RSN, event token,
+  message version, event ID, canonical item ID, item name, loot source, drop time, and a random
+  claim ID that stays the same on retries. A claim without an answer is kept in RuneLite's
+  configuration, without the token or URL, and retried after a board loads.
   [Settings and warning](src/main/java/dinkbingo/BingoConfig.java) ·
   [HTTP client](src/main/java/dinkbingo/BingoClient.java) ·
   [Request fields](src/main/java/dinkbingo/BingoResponses.java)

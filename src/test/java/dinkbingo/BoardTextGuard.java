@@ -24,7 +24,7 @@ final class BoardTextGuard {
     private static final Set<String> SANITIZERS = Set.of(
         "boardText", "struckThrough", "escape", "wrappingLabel");
     private static final Pattern UNSAFE_GETTER = Pattern.compile(
-        "\\.(?:getName|getTeam|getClaimedBy|getDetail|getAction)\\s*\\(");
+        "\\.(?:getName|getItemName|getTileName|getTeam|getClaimedBy|getDetail|getAction)\\s*\\(");
     private static final Pattern SINK = Pattern.compile(
         "(?<![A-Za-z0-9_])(?:setToolTipText|setText|smallLabel|new\\s+JLabel)\\s*\\(");
     private static final Pattern NULL_CHECK = Pattern.compile(

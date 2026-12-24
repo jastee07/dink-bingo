@@ -210,6 +210,7 @@ public final class SystemCheck {
                         + "ask the organizer whether the deployment has moved.");
             case REJECTED:
                 if (BingoErrors.isBadToken(status.getBackendError())
+                    || BingoErrors.isClientOutdated(status.getBackendError())
                     || BingoErrors.isUnsupportedRequest(status.getBackendError())) {
                     // Named by the token or version row, which say what to do about it.
                     return Row.ready("Backend", "Answered, but refused the request");
@@ -241,12 +242,17 @@ public final class SystemCheck {
     }
 
     /**
-     * There is no version number on the wire yet, so this reports the one incompatibility the
-     * current protocol can actually prove: a deployment that does not understand the request
-     * at all, which is what an Apps Script left on an old copy of {@code Code.gs} looks like.
-     * Everything else reads "not reported" rather than inventing a pass.
+     * A backend that loads a board without naming a version predates event identity. It still
+     * works, so that is a warning; one that does not understand the request at all, or refuses
+     * this client's version, is a failure. Anything unproved reads "not reported".
      */
     private static Row versionRow(SystemStatus status) {
+        if (status.getFetch() == SystemStatus.Fetch.REJECTED
+            && BingoErrors.isClientOutdated(status.getBackendError())) {
+            return Row.failed("Backend version", "This plugin is too old for it",
+                "Update Bingo with Dink Notifications from the Plugin Hub, then run the checks "
+                    + "again.");
+        }
         if (status.getFetch() == SystemStatus.Fetch.REJECTED
             && BingoErrors.isUnsupportedRequest(status.getBackendError())) {
             return Row.failed("Backend version", "The deployment did not understand the request",
@@ -254,6 +260,12 @@ public final class SystemCheck {
                     + "backend/Code.gs.");
         }
         if (status.getFetch() == SystemStatus.Fetch.LOADED) {
+            BingoBoard board = status.getBoard();
+            if (board != null && !board.getEvent().isVersioned()) {
+                return Row.warning("Backend version", "Older than this plugin",
+                    "Drops are still claimed, but this backend cannot tell one event from "
+                        + "another. Ask the organizer to update the Apps Script.");
+            }
             return Row.ready("Backend version", "Answers this client's requests");
         }
         return Row.notChecked("Backend version", "Not reported");
@@ -292,10 +304,12 @@ public final class SystemCheck {
         if (board == null) {
             return Row.notChecked("Event", "Not checked yet");
         }
+        String name = board.getEvent().getName();
+        String prefix = name.isEmpty() ? "" : name + " — ";
         if (board.isEventOpen()) {
-            return Row.ready("Event", "Open");
+            return Row.ready("Event", prefix + "Open");
         }
-        return Row.warning("Event", "Closed — drops will not be claimed",
+        return Row.warning("Event", prefix + "Closed — drops will not be claimed",
             "If it should be running, ask the organizer to open the event on the Config tab.");
     }
 
