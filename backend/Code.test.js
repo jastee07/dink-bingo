@@ -2624,6 +2624,23 @@ assert.strictEqual(dyeWorld(t => {
   for (let i = 0; i < 80; i++) t.Audit.push([claimedOn, "jake", i, "duplicate", "", "{}", "dye"]);
 }).context.listTileAudit("dye")[0].itemId, "79", "the newest rows come first");
 
+// A column added to the schema later does not break the sidebar on a sheet without it, and a
+// failed removal puts back whatever columns the sheet has.
+const wider = dyeWorld(t => {
+  t.Claims[0].push("added_later");
+  t.Claims.slice(1).forEach(row => row.push(claimedOn));
+});
+const older = dyeWorld();
+older.context.SHEET_HEADERS.Claims.push("added_later");
+older.context.SHEET_HEADERS.Audit.push("added_later");
+assert.deepStrictEqual(plain(older.context.listClaimedTiles()), listing);
+assert.strictEqual(older.context.listTileAudit("whip").length, 1);
+assert.deepStrictEqual(plain(wider.context.listClaimedTiles()), listing);
+const widerBefore = wider.snapshot();
+wider.failOn.deleteRow = 3;
+assert.throws(() => wider.context.reopenTile("Team One", "dye"), /left as it was/);
+assert.strictEqual(wider.snapshot(), widerBefore);
+
 // Removing one item from a completed tile reopens it, and touches nothing else.
 const partial = dyeWorld();
 const otherTabs = exceptClaimsAndAudit(partial);

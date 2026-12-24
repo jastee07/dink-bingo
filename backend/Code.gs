@@ -2634,7 +2634,8 @@ function correctClaims() {
 /** Every team's claimed tiles with their contributions. Rows that fail validation are included. */
 function listClaimedTiles() {
   var values = textValues(sheet(SHEET_CLAIMS).getDataRange().getValues());
-  var columns = requireColumns(values[0], SHEET_CLAIMS, SHEET_HEADERS[SHEET_CLAIMS]);
+  var columns = requireColumns(values[0], SHEET_CLAIMS,
+    ['team', 'tile_id', 'tile_name', 'item_id', 'item_name', 'rsn', 'claimed_at', 'source']);
   var catalog = { byTileId: {} };
   try {
     catalog = readTiles();
@@ -2674,7 +2675,8 @@ function listClaimedTiles() {
 /** The newest Audit rows naming this tile, for every team. The raw payload is left out. */
 function listTileAudit(tileId) {
   var values = textValues(sheet(SHEET_AUDIT).getDataRange().getValues());
-  var columns = requireColumns(values[0], SHEET_AUDIT, SHEET_HEADERS[SHEET_AUDIT]);
+  var columns = requireColumns(values[0], SHEET_AUDIT,
+    ['ts', 'rsn', 'item_id', 'result', 'notes', 'tile_id']);
   var out = [];
   for (var r = values.length - 1; r >= 1 && out.length < AUDIT_HISTORY_LIMIT; r--) {
     if (String(values[r][columns.tile_id]).trim() !== String(tileId).trim()) continue;
