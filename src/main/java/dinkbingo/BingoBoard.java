@@ -30,6 +30,8 @@ public final class BingoBoard {
 
     private final boolean eventOpen;
 
+    private final EventInfo event;
+
     private final Map<Integer, BingoTile> byItemId;
 
     /** Logical tile ids this team has not claimed yet. */
@@ -47,7 +49,13 @@ public final class BingoBoard {
     private final TeamStandings standings;
 
     public BingoBoard(@Nullable String team, List<BingoTile> tiles, boolean eventOpen) {
-        this(team, tiles, eventOpen, null, null);
+        this(team, tiles, eventOpen, EventInfo.UNIDENTIFIED);
+    }
+
+    public BingoBoard(
+        @Nullable String team, List<BingoTile> tiles, boolean eventOpen, EventInfo event
+    ) {
+        this(team, tiles, eventOpen, event, null, null);
     }
 
     public BingoBoard(
@@ -57,6 +65,18 @@ public final class BingoBoard {
         @Nullable List<TeamActivity> activity,
         @Nullable TeamStandings standings
     ) {
+        this(team, tiles, eventOpen, EventInfo.UNIDENTIFIED, activity, standings);
+    }
+
+    public BingoBoard(
+        @Nullable String team,
+        List<BingoTile> tiles,
+        boolean eventOpen,
+        EventInfo event,
+        @Nullable List<TeamActivity> activity,
+        @Nullable TeamStandings standings
+    ) {
+        this.event = event;
         this.team = team;
         this.standings = standings;
         this.activity = activity == null

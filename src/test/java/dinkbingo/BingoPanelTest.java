@@ -1441,7 +1441,8 @@ class BingoPanelTest {
             .loggedIn(true)
             .rsn("Jake")
             .fetch(SystemStatus.Fetch.LOADED)
-            .board(new BingoBoard("Team One", tiles(), true))
+            .board(new BingoBoard("Team One", tiles(), true,
+                EventInfo.of("event-one-0123", "", EventInfo.API_VERSION)))
             .detectionEnabled(true)
             .dink(SystemStatus.Presence.RUNNING)
             .lootTracker(SystemStatus.Presence.RUNNING);

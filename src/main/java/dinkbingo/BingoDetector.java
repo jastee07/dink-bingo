@@ -14,10 +14,8 @@ import javax.inject.Singleton;
 import java.util.Collection;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -39,13 +37,16 @@ public class BingoDetector {
     private final ItemManager itemManager;
     private final BingoConfig config;
     private final BingoClient bingoClient;
+    private final PendingClaims pendingClaims;
 
     @Inject
-    public BingoDetector(Client client, ItemManager itemManager, BingoConfig config, BingoClient bingoClient) {
+    public BingoDetector(Client client, ItemManager itemManager, BingoConfig config, BingoClient bingoClient,
+                         PendingClaims pendingClaims) {
         this.client = client;
         this.itemManager = itemManager;
         this.config = config;
         this.bingoClient = bingoClient;
+        this.pendingClaims = pendingClaims;
     }
 
     /** The latest board snapshot; replaced wholesale, never mutated. */
@@ -69,28 +70,15 @@ public class BingoDetector {
     private final AtomicLong generation = new AtomicLong();
 
     /**
-     * Invoked with the response and the loot source for every submitted claim, off the client
-     * thread and on whichever thread completed the request. The source is carried through
-     * rather than read from shared state, because another drop can land during the backend
-     * round trip.
+     * Invoked once for every submitted claim, off the client thread and on whichever thread
+     * completed the request. The outcome carries the claim it answers rather than relying on
+     * shared state, because another drop can land during the backend round trip.
      */
-    private volatile BiConsumer<ClaimResponse, String> claimListener = (res, source) -> {
+    private volatile Consumer<ClaimOutcome> claimListener = outcome -> {
     };
 
-    public void setClaimListener(BiConsumer<ClaimResponse, String> listener) {
+    public void setClaimListener(Consumer<ClaimOutcome> listener) {
         this.claimListener = listener;
-    }
-
-    /**
-     * Invoked with the item name when a submitted claim never produced a usable response, so
-     * the player learns the drop was not recorded. The claim stays unresolved, so a later drop
-     * of the same item is submitted again.
-     */
-    private volatile Consumer<String> claimUnresolvedListener = itemName -> {
-    };
-
-    public void setClaimUnresolvedListener(Consumer<String> listener) {
-        this.claimUnresolvedListener = listener;
     }
 
     /**
@@ -191,7 +179,15 @@ public class BingoDetector {
         if (!shouldSubmit(itemId)) {
             return;
         }
+        // One snapshot, so the claim names the event whose board the drop was matched against
+        // even if a refresh replaces the board in between.
+        BingoBoard board = this.board;
         BingoTile tile = board.getByItemId().get(itemId);
+        // An earlier drop of this item is still being claimed. It counts for exactly what this
+        // one would, and it has the earlier drop time.
+        if (pendingClaims.isPending(itemId, board.getEvent().getId(), getPlayerName())) {
+            return;
+        }
         if (tile == null || !inFlight.add(itemId)) {
             return; // lost the race against another event for this exact item
         }
@@ -203,43 +199,28 @@ public class BingoDetector {
         claim.setItemName(option != null ? option.getName() : String.valueOf(itemId));
         claim.setSource(source != null ? source : "");
         claim.setClaimId(UUID.randomUUID().toString());
+        claim.setEventId(board.getEvent().getId());
+        claim.setDroppedAt(System.currentTimeMillis());
         long claimGeneration = generation.get();
 
         log.debug("Submitting bingo claim for {} ({}) from {}", claim.getItemName(), itemId, source);
 
-        CompletableFuture<ClaimResponse> pending;
-        try {
-            pending = bingoClient.submitClaim(claim);
-        } catch (RuntimeException e) {
-            // The client is expected to surface every failure as a completed future, but do not
-            // depend on that for the in-flight marker: a throw here would otherwise pin the item
-            // for the rest of the session and block every later drop of it.
-            inFlight.remove(itemId);
-            log.warn("Bingo claim for {} was not submitted", itemId, e);
-            return;
-        }
-
-        pending.whenComplete((response, error) -> {
+        pendingClaims.submit(claim).whenComplete((outcome, error) -> {
             try {
-                if (claimGeneration != generation.get()) {
-                    return; // plugin reset, logout, or configuration change while request was in flight
-                }
-                if (error != null || response == null) {
-                    // Unresolved: allow a later drop of the same item to try again. Tell the
-                    // player, because the drop was not recorded and a rare one may need the
-                    // organizer. Never announced -- nothing reached the sheet.
-                    log.debug("Bingo claim for {} did not resolve", itemId, error);
-                    claimUnresolvedListener.accept(claim.getItemName());
+                // No outcome means a logout or shutdown overtook it. The claim is still queued,
+                // so it is sent again, and answered the same way, next time.
+                if (outcome == null || claimGeneration != generation.get()) {
                     return;
                 }
-                if (response.isResolvedOutcome()) {
+                ClaimResponse response = outcome.getResponse();
+                if (response != null && response.isResolvedOutcome()) {
                     if (response.isComplete()) {
                         resolvedTiles.add(tile.getId());
                     } else {
                         resolvedItems.add(itemId);
                     }
                 }
-                claimListener.accept(response, claim.getSource());
+                claimListener.accept(outcome);
             } finally {
                 inFlight.remove(itemId);
             }

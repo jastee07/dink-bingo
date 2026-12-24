@@ -18,6 +18,7 @@ the normal Dink configuration and capture behavior.
 | --- | --- | --- |
 | Slow backend stalls other work | [BingoClient](src/main/java/dinkbingo/BingoClient.java) | `./gradlew test --tests 'dinkbingo.BingoClientTest.doesNotHoldTheSharedSchedulerThreadWhileARequestIsInFlight'` |
 | Stale board or response after logout | [BingoPlugin](src/main/java/dinkbingo/BingoPlugin.java) | `./gradlew test --tests 'dinkbingo.BingoPluginLifecycleTest'` |
+| Queued claim is lost, sent twice, or never retried | [PendingClaims](src/main/java/dinkbingo/PendingClaims.java) | `./gradlew test --tests 'dinkbingo.PendingClaimsTest'` |
 | Eligible drop never claims or is deduplicated incorrectly | [BingoDetector](src/main/java/dinkbingo/BingoDetector.java) | `./gradlew test --tests 'dinkbingo.BingoDetectorTest'` |
 | Missing or incorrect Dink announcement | [BingoAnnouncer](src/main/java/dinkbingo/BingoAnnouncer.java) | `./gradlew test --tests 'dinkbingo.BingoAnnouncerTest'` |
 | Wrong contribution, replay, or unclaim result in the Sheet | [Apps Script](backend/Code.gs) | `node backend/Code.test.js` |
@@ -31,6 +32,10 @@ with a reversible test tile separately when the change affects the Dink handoff.
 - `src/main/java/dinkbingo/BingoPlugin.java`: RuneLite subscriptions and lifecycle wiring.
 - `BingoDetector.java`: canonicalization, board matching, and in-flight/resolved dedupe.
 - `BingoClient.java`: Apps Script board/claim HTTP client and retry behavior.
+- `PendingClaims.java`, `PendingClaim.java`, `ClaimOutcome.java`: the saved queue every claim goes
+  through until the backend decides it. `PendingClaimsView.java` lists it in the sidebar.
+- `DropPictures.java`: a picture of each drop, saved on the player's computer only if its claim has to
+  wait. Dink's external message has no field for an image, so it cannot be part of the post.
 - `BingoAnnouncer.java`: Dink external-plugin payload; this is the screenshot/Discord boundary.
 - `BingoPanel.java`: sidebar board, refresh control, the local search/filter/sort strip, and
   the readiness report view.
@@ -40,6 +45,8 @@ with a reversible test tile separately when the change affects the Dink handoff.
   construction: `SystemStatus` carries no URL or token, so no row can put either on screen.
 - `PanelSection.java`, `TeamActivity.java`, `TeamStandings.java`: the sidebar's tabs and the data behind them. Every tab
   is drawn by the same render from the same board snapshot; none of them fetches anything.
+- `EventInfo.java`: which event a board belongs to and the protocol version. `API_VERSION` here and
+  in `Code.gs` name the same messages; change them together.
 - `BoardFilter.java`, `BoardProgressFilter.java`, `BoardSort.java`: how the sidebar narrows and
   orders the rows. A view over the immutable board only; nothing here may affect claim
   eligibility or backend state.
@@ -148,6 +155,19 @@ authorization and a reversible test tile/team.
 - Reuse the same `claimId` across retries. One `claimId` names one logical operation, and its
   outcome must not change between attempts: accepted contributions replay from `Claims`,
   terminal rejections from `Attempts`.
+- A claim carries the `event_id` of the board it matched, and the backend refuses any other one.
+  `event_id` is public: never use a credential as one, and never return a Config value to players
+  without the credential check in `eventIdOf` or `publicConfigText`.
+- An older client must keep working with a newer backend, and the reverse. New fields are optional
+  on both sides; ending support for a version is `MIN_CLIENT_API_VERSION`, not a missing field.
+- Every claim is saved before its first request and leaves the queue only when the plugin has
+  announced or reported a decision, or the player discards it. A saved claim never holds a token,
+  the backend URL, or text the backend chose.
+- A queued claim is sent only for the player who got the drop, only after a board for the same
+  `event_id` has loaded. A claim with no event id is never saved.
+- After `event_end`, a claim is accepted only for this event, within `late_claim_hours`, with a
+  reported drop time inside the window. The time comes from the player's computer, so the row must
+  stay marked in `late_drop_at`. While the event is open the reported time is not used.
 - Keep Apps Script mutations under `LockService.getScriptLock()`.
 - Everything in the board response is readable by anyone with the event token. List returned fields
   one by one, bound every list, and never return a claim id, source, or `Audit` or `Config` value.

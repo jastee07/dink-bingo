@@ -35,7 +35,7 @@ SHEET_HEADERS[SHEET_ITEMS] = [
 SHEET_HEADERS[SHEET_TEAMS] = ['rsn', 'team'];
 SHEET_HEADERS[SHEET_CLAIMS] = [
   'team', 'tile_id', 'tile_name', 'item_id', 'item_name', 'rsn', 'claimed_at', 'claim_id',
-  'source', 'progress_after', 'completed_tile'
+  'source', 'progress_after', 'completed_tile', 'late_drop_at'
 ];
 SHEET_HEADERS[SHEET_AUDIT] = [
   'ts', 'rsn', 'item_id', 'result', 'notes', 'raw_payload', 'tile_id'
@@ -57,7 +57,8 @@ var AUTH_REJECT_TTL_SECONDS = 6 * 60 * 60;
 // How many new claims one player may submit per window. See claimAllowed.
 var CLAIM_CAP = 30;
 var CLAIM_CAP_WINDOW_MS = 10 * 60 * 1000;
-// Attempts at one admitted claim that are not counted again. The client makes at most four.
+// Attempts at one admitted claim that are not counted again. The client makes four at first, then
+// one per retry of a queued claim, at growing intervals.
 var CLAIM_FREE_ATTEMPTS = 8;
 
 // Every board refresh carries the team's newest contributions and the standings, so both lists
@@ -70,6 +71,28 @@ var DISPLAY_TEXT_LIMIT = 100;
 // such as "constructor", which would look like a claim that was already recorded.
 var CLAIM_ID_PATTERN = /^(?=.*-)[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 
+// The version of the board and claim messages, and the oldest client version this script still
+// answers. Clients that predate the number send none and count as version 2. Raise the minimum
+// only when an old client would record something wrong; it stops every such player.
+var API_VERSION = 3;
+var MIN_CLIENT_API_VERSION = 2;
+var UNVERSIONED_CLIENT = 2;
+
+// Config values that are sent to players are plain text and bounded.
+var EVENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
+var EVENT_NAME_MAX_LENGTH = 60;
+// Short enough to fit on one line of the overlay. The client applies the same limit.
+var VERIFICATION_CODE_MAX_LENGTH = 24;
+
+// How long after event_end a claim for a drop from before it is still accepted, unless Config
+// sets late_claim_hours. 0 turns late claims off. See lateClaimDecision.
+var LATE_CLAIM_HOURS = 24;
+var LATE_CLAIM_MAX_HOURS = 168;
+
+// Filled in only for a claim accepted after event_end, with the drop time the player's client
+// reported, so an organizer can find and review those rows.
+var LATE_COLUMN = 'late_drop_at';
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
@@ -80,7 +103,7 @@ function doGet(e) {
     var action = params.action || 'board';
 
     if (action === 'ping') {
-      return json({ status: 'ok', version: 2 });
+      return json({ status: 'ok', version: API_VERSION });
     }
     if (action === 'board' || action === 'unclaim') {
       return json({ status: 'error', error: 'post_required' });
@@ -123,6 +146,7 @@ function handleBoard(params) {
     noteRejectedAuth('participant token');
     return json({ status: 'error', error: 'bad_token' });
   }
+  if (!clientSupported(params)) return json(clientOutdated());
 
   var rsn = normalizeRsn(params.rsn);
   var roster = requireRoster(readRoster());
@@ -156,6 +180,12 @@ function handleBoard(params) {
 
   return json({
     status: 'ok',
+    apiVersion: API_VERSION,
+    minClientApiVersion: MIN_CLIENT_API_VERSION,
+    eventId: eventIdOf(cfg),
+    eventName: publicConfigText(cfg, 'event_name', EVENT_NAME_MAX_LENGTH),
+    // Always sent, so a blank code is not mistaken for a script that has no such setting.
+    verificationCode: publicConfigText(cfg, 'verification_code', VERIFICATION_CODE_MAX_LENGTH),
     team: team,
     remaining: team ? remaining : catalog.tiles.length,
     total: catalog.tiles.length,
@@ -277,6 +307,7 @@ function handleClaim(body) {
     noteRejectedAuth('participant token');
     return json({ status: 'error', error: 'bad_token' });
   }
+  if (!clientSupported(body)) return json(clientOutdated());
 
   var rsn = normalizeRsn(body.rsn);
   var itemId = parseInt(body.itemId, 10);
@@ -303,6 +334,12 @@ function handleClaim(body) {
   if (!claimIdUsable(body.claimId)) {
     audit(rsn, itemId, 'bad_request', body, 'claim_id is not letters, digits, and hyphens');
     return json({ status: 'error', error: 'bad_claim_id', retryable: false });
+  }
+  // Before the replay check, because a claim id from another event has no answer here. A client
+  // that predates event ids sends none and is bound by the event token alone.
+  if (body.eventId && body.eventId !== eventIdOf(cfg)) {
+    audit(rsn, itemId, 'event_changed', body, 'the claim belongs to a different event_id');
+    return json({ status: 'error', error: 'event_changed', retryable: false });
   }
 
   // Read Items and Teams before taking the lock. A full getDataRange() round trip is the slow
@@ -344,7 +381,7 @@ function handleClaim(body) {
       if (prior) {
         var replayTile = catalog.byTileId[tileMapKey(prior.tileId)];
         var replayState = getClaimState(claims, prior.team, prior.tileId);
-        return json(claimResult(
+        return json(withDropTime(claimResult(
           prior.completedTile ? 'claimed' : 'progress',
           true,
           prior.team,
@@ -353,7 +390,7 @@ function handleClaim(body) {
           replayState,
           claims,
           catalog
-        ));
+        ), body));
       }
 
       // Accepted claims take precedence: Claims is the authoritative record and a row there
@@ -377,8 +414,22 @@ function handleClaim(body) {
     // Every rejection below goes through rejectClaim: each one must write an Audit row and a
     // ledger row before it answers, or a retry of the same claimId is re-evaluated against
     // whatever the state has become and can return a different outcome. See readAttempts.
-    if (!eventOpen(cfg)) {
-      return rejectClaim(attempts, body, { status: 'event_closed', rsn: rsn, itemId: itemId });
+    var received = new Date();
+    var lateDropAt = null;
+    if (!eventOpen(cfg, received)) {
+      var late = lateClaimDecision(cfg, body, received);
+      if (!late.droppedAt) {
+        return rejectClaim(attempts, body, {
+          status: 'event_closed', rsn: rsn, itemId: itemId, itemName: body.itemName,
+          notes: late.reason
+        });
+      }
+      lateDropAt = late.droppedAt;
+      if (claims.lateColumn == null) {
+        // Not a rejection: the client keeps the claim and retries once the column is there.
+        throw new Error(SHEET_CLAIMS + ' has no ' + LATE_COLUMN +
+          ' column for a late claim; run setupSheet()');
+      }
     }
 
     // Past the replay check, so an ambiguous Teams tab can now fail visibly without stranding
@@ -436,9 +487,10 @@ function handleClaim(body) {
       claimId: body.claimId || Utilities.getUuid(),
       source: body.source || '',
       progressAfter: progress,
-      completedTile: complete
+      completedTile: complete,
+      lateDropAt: lateDropAt ? lateDropAt.toISOString() : null
     };
-    appendSheetRow(sheet(SHEET_CLAIMS), [
+    var claimRow = [
       contribution.team,
       contribution.tileId,
       contribution.tileName,
@@ -450,10 +502,16 @@ function handleClaim(body) {
       contribution.source,
       contribution.progressAfter,
       contribution.completedTile
-    ]);
+    ];
+    if (lateDropAt) {
+      while (claimRow.length < claims.lateColumn) claimRow.push('');
+      claimRow[claims.lateColumn] = lateDropAt;
+    }
+    appendSheetRow(sheet(SHEET_CLAIMS), claimRow);
     SpreadsheetApp.flush();
 
     auditLocked(rsn, itemId, status, body,
+      (lateDropAt ? 'LATE CLAIM, drop reported at ' + sheetTime(lateDropAt) + '; ' : '') +
       'team ' + team + ', tile ' + tile.id + ', progress ' + progress + '/' + tile.required);
 
     state = addContribution(claims, contribution);
@@ -463,7 +521,8 @@ function handleClaim(body) {
     // embed at all. Keeping the claim path free of UrlFetchApp also means a slow or
     // rate-limited Discord endpoint can never extend the script lock hold and turn concurrent
     // drops into lock_timeout retries.
-    return json(claimResult(status, false, team, tile, contribution, state, claims, catalog));
+    return json(withDropTime(
+      claimResult(status, false, team, tile, contribution, state, claims, catalog), body));
   } finally {
     lock.releaseLock();
   }
@@ -761,7 +820,9 @@ function readClaims(catalog) {
   var columns = requireColumns(values[0], SHEET_CLAIMS,
     ['team', 'tile_id', 'tile_name', 'item_id', 'item_name', 'rsn', 'claimed_at',
       'claim_id', 'source', 'progress_after', 'completed_tile']);
-  var claims = { rows: [], byClaimId: {}, byTile: {} };
+  // Not required: a sheet from before late claims keeps working without it.
+  var lateColumn = columns[LATE_COLUMN];
+  var claims = { rows: [], byClaimId: {}, byTile: {}, lateColumn: lateColumn };
   for (var r = 1; r < values.length; r++) {
     var team = String(values[r][columns.team] || '').trim();
     var tileId = String(values[r][columns.tile_id] || '').trim();
@@ -780,6 +841,7 @@ function readClaims(catalog) {
       source: String(values[r][columns.source] || ''),
       progressAfter: parseInt(values[r][columns.progress_after], 10) || 1,
       completedTile: truthy(values[r][columns.completed_tile]),
+      lateDropAt: lateColumn == null ? null : isoOrNull(values[r][lateColumn]),
       row: r + 1
     };
     if (catalog) validateContribution(catalog, contribution);
@@ -999,9 +1061,12 @@ function claimResult(status, replay, team, tile, contribution, state, claims, ca
   var resultComplete = replay ? contribution.completedTile : complete;
   var completion = tile && complete ? state.contributions[tile.required - 1] : null;
   var resultCompletion = resultComplete ? (replay ? contribution : completion) : null;
+  // A duplicate names the row that won, whose lateness says nothing about this claim.
+  var late = status !== 'duplicate' && !!contribution.lateDropAt;
   return {
     status: status,
     replay: replay,
+    late: late,
     team: team,
     tileId: contribution.tileId,
     tileName: contribution.tileName,
@@ -1256,7 +1321,7 @@ function auditLocked(rsn, itemId, result, payload, notes) {
  */
 function sanitizeAuditPayload(payload) {
   var input = payload || {};
-  var allowed = ['action', 'rsn', 'itemId', 'itemName', 'source', 'claimId',
+  var allowed = ['action', 'rsn', 'itemId', 'itemName', 'source', 'claimId', 'eventId', 'droppedAt',
     'team', 'tileId', 'tile_id', 'item_id'];
   var safe = {};
   for (var i = 0; i < allowed.length; i++) {
@@ -1286,6 +1351,46 @@ function tokenValid(cfg, token) {
   return String(token || '') === String(cfg.token);
 }
 
+function clientSupported(request) {
+  return (parseInt(request.apiVersion, 10) || UNVERSIONED_CLIENT) >= MIN_CLIENT_API_VERSION;
+}
+
+function clientOutdated() {
+  return {
+    status: 'error',
+    error: 'client_outdated',
+    retryable: false,
+    apiVersion: API_VERSION,
+    minClientApiVersion: MIN_CLIENT_API_VERSION
+  };
+}
+
+/**
+ * The id that ties claims to this event, or null when Config holds none that can be used.
+ *
+ * It is sent to every player, so a credential pasted into the wrong row is never returned.
+ */
+function eventIdOf(cfg) {
+  var id = cfg.event_id;
+  if (typeof id !== 'string' || !EVENT_ID_PATTERN.test(id) || isCredential(cfg, id)) return null;
+  return id;
+}
+
+/** A Config value that players are shown: one bounded line, and never a credential. */
+function publicConfigText(cfg, key, maxLength) {
+  var value = cfg[key];
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  var text = String(value).replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, ' ').trim();
+  return isCredential(cfg, text) ? '' : text.slice(0, maxLength).trim();
+}
+
+function isCredential(cfg, text) {
+  return !!text && [cfg.token, cfg.admin_token].some(function(secret) {
+    var value = String(secret == null ? '' : secret).trim();
+    return value !== '' && text.indexOf(value) !== -1;
+  });
+}
+
 function eventOpen(cfg, now) {
   var current = now || new Date();
   var start = parseEventBoundary(cfg.event_start, 'event_start');
@@ -1296,6 +1401,73 @@ function eventOpen(cfg, now) {
   if (start && current.getTime() < start.getTime()) return false;
   if (end && current.getTime() > end.getTime()) return false;
   return true;
+}
+
+/**
+ * Whether a claim that arrived outside the event window is for a drop from inside it.
+ *
+ * Returns the drop time, or the reason the claim stays closed. The time comes from the player's
+ * computer and proves nothing, so it only ever helps within a limited period after event_end, for
+ * a claim that names this event, and the row is marked for review. While the event is open the
+ * reported time is not used at all: a wrong clock must not cost anyone a live drop.
+ */
+function lateClaimDecision(cfg, body, received) {
+  var start = parseEventBoundary(cfg.event_start, 'event_start');
+  var end = parseEventBoundary(cfg.event_end, 'event_end');
+  if (!end || received.getTime() <= end.getTime()) return { reason: 'before event_start' };
+  var droppedAt = dropTime(body);
+  if (!body.eventId || !droppedAt) {
+    return { reason: 'after event_end, with no event id or drop time' };
+  }
+  // Nothing is credited below, but the drop did reach the sheet. The Audit row is what an
+  // organizer needs to decide it by hand.
+  var uncounted = 'NOT COUNTED, drop reported at ' + sheetTime(droppedAt) + ': ';
+  var hours = lateClaimHours(cfg);
+  if (received.getTime() > end.getTime() + hours * 60 * 60 * 1000) {
+    return { reason: uncounted + 'received more than ' + hours + ' hours after event_end' };
+  }
+  // Received after event_end, so this also refuses a time in the future.
+  if (body.droppedAt > end.getTime() || (start && body.droppedAt < start.getTime())) {
+    return { reason: uncounted + 'the reported drop time is outside the event' };
+  }
+  return { droppedAt: droppedAt };
+}
+
+/** The drop time a claim reports, as a date, or null. An instant, so no time zone is involved. */
+function dropTime(body) {
+  if (typeof body.droppedAt !== 'number' || !isFinite(body.droppedAt)) return null;
+  var date = new Date(body.droppedAt);
+  return isNaN(date.getTime()) ? null : date;
+}
+
+/** A time as the organizer reads the rest of the sheet, with the zone spelled out. */
+function sheetTime(date) {
+  return Utilities.formatDate(date,
+    SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone(), 'yyyy-MM-dd HH:mm z');
+}
+
+/** Tell the client what to write in Discord, in the sheet's time zone instead of the player's. */
+function withDropTime(result, body) {
+  var droppedAt = dropTime(body);
+  if (droppedAt) result.dropTime = sheetTime(droppedAt);
+  return result;
+}
+
+function lateClaimHours(cfg) {
+  var value = cfg.late_claim_hours;
+  if (value == null || String(value).trim() === '') return LATE_CLAIM_HOURS;
+  var hours = Object.prototype.toString.call(value) === '[object Date]' ? NaN : Number(value);
+  if (!(hours >= 0 && hours <= LATE_CLAIM_MAX_HOURS)) {
+    throw new Error('late_claim_hours must be a number from 0 to ' + LATE_CLAIM_MAX_HOURS);
+  }
+  return hours;
+}
+
+/** An ISO time for a date cell, or null for a blank or unreadable one. */
+function isoOrNull(value) {
+  if (value === '' || value == null) return null;
+  var date = new Date(value);
+  return isNaN(date.getTime()) ? null : date.toISOString();
 }
 
 /**
@@ -1352,6 +1524,9 @@ var FINDING_WARNING = 'WARNING';
 
 // The generated tokens are 36-character UUIDs. Anything much shorter was typed by hand.
 var MIN_TOKEN_LENGTH = 16;
+
+// Config rows whose values are sent to players. They must never hold a credential.
+var PUBLIC_CONFIG_KEYS = ['event_id', 'event_name', 'verification_code'];
 
 // Config rows that older versions read. The webhook is a live credential nothing uses.
 var RETIRED_CONFIG_KEYS = ['discord_webhook', 'announce_from_backend'];
@@ -1455,8 +1630,9 @@ function inspectSchema(findings) {
     var values = sh.getDataRange().getValues();
     if (name === SHEET_CLAIMS) values = textValues(values);
     var columns = headerMap(values[0] || []);
-    // notes is for the organizer; nothing reads it.
-    var expected = name === SHEET_ITEMS ?
+    // The last column of these two is not needed: notes is for the organizer, and a sheet
+    // without late_drop_at only loses late claims, which inspectClaims reports.
+    var expected = name === SHEET_ITEMS || name === SHEET_CLAIMS ?
       SHEET_HEADERS[name].slice(0, -1) : SHEET_HEADERS[name];
     var missing = expected.filter(function(header) { return columns[header] == null; });
     for (var m = 0; m < missing.length; m++) {
@@ -1656,6 +1832,12 @@ function inspectClaims(table, tiles, teams, findings) {
   var columns = table.columns;
   var contributionRows = {};
   var claimIdRows = {};
+  var lateColumn = columns[LATE_COLUMN];
+  if (lateColumn == null) {
+    addFinding(findings, FINDING_WARNING, SHEET_CLAIMS, 1, LATE_COLUMN,
+      'The column is missing, so a claim that arrives after event_end cannot be recorded.',
+      'Run setupSheet() to add it.');
+  }
 
   for (var r = 1; r < values.length; r++) {
     if (values[r].join('') === '') continue;
@@ -1704,6 +1886,12 @@ function inspectClaims(table, tiles, teams, findings) {
       claimIdRows['$' + claimId] = row;
     }
 
+    if (lateColumn != null && String(values[r][lateColumn]).trim() !== '') {
+      addFinding(findings, FINDING_WARNING, SHEET_CLAIMS, row, LATE_COLUMN,
+        'A late claim: it arrived after event_end, for a drop the player\'s client says came before.',
+        'Check it against the Discord post. Remove the row if it should not count.');
+    }
+
     var claimedAt = values[r][columns.claimed_at];
     if (claimedAt && isNaN(new Date(claimedAt).getTime())) {
       claimsError(findings, row, 'claimed_at', 'claimed_at is not a date/time.',
@@ -1718,7 +1906,8 @@ function claimsError(findings, row, field, problem, fix) {
 
 /** Report every Config problem without repeating any value, or any key it does not know. */
 function inspectConfig(table, now, findings) {
-  var known = ['token', 'admin_token', 'event_start', 'event_end'].concat(RETIRED_CONFIG_KEYS);
+  var known = ['token', 'admin_token', 'event_start', 'event_end', 'late_claim_hours'].concat(
+    PUBLIC_CONFIG_KEYS, RETIRED_CONFIG_KEYS);
   var entries = {};
   for (var r = 1; r < table.values.length; r++) {
     var key = String(table.values[r][0]).trim();
@@ -1740,6 +1929,10 @@ function inspectConfig(table, now, findings) {
       'Replace admin_token with a different value.');
   }
 
+  inspectEventId(entries, findings);
+  inspectPublicText(entries, 'event_name', EVENT_NAME_MAX_LENGTH, findings);
+  inspectPublicText(entries, 'verification_code', VERIFICATION_CODE_MAX_LENGTH, findings);
+
   var start = inspectBoundary(entries.event_start, 'event_start', findings);
   var end = inspectBoundary(entries.event_end, 'event_end', findings);
   if (start && end && start.getTime() > end.getTime()) {
@@ -1747,8 +1940,19 @@ function inspectConfig(table, now, findings) {
       'event_end is before event_start.', 'Correct whichever boundary is wrong.');
   } else if (end && end.getTime() < now.getTime()) {
     addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entries.event_end.row, 'event_end',
-      'event_end has already passed, so every new claim is rejected.',
+      'event_end has already passed, so every new drop is rejected.',
       'Set the end of the next event, or leave it if this one is over.');
+  }
+
+  if (entries.late_claim_hours) {
+    try {
+      lateClaimHours({ late_claim_hours: entries.late_claim_hours.value });
+    } catch (err) {
+      addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entries.late_claim_hours.row,
+        'late_claim_hours', 'late_claim_hours is not a number from 0 to ' + LATE_CLAIM_MAX_HOURS +
+        ', so claims that arrive after event_end fail.',
+        'Enter a number of hours, or leave it blank for ' + LATE_CLAIM_HOURS + '.');
+    }
   }
 
   for (var i = 0; i < RETIRED_CONFIG_KEYS.length; i++) {
@@ -1778,6 +1982,59 @@ function inspectToken(entry, key, findings) {
     addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entry.row, key,
       key + ' is short enough to guess.', 'Replace it with a new UUID.');
   }
+}
+
+/** The Config credentials in the shape the request path reads them. */
+function configCredentials(entries) {
+  return {
+    token: entries.token && entries.token.value,
+    admin_token: entries.admin_token && entries.admin_token.value
+  };
+}
+
+function inspectEventId(entries, findings) {
+  var entry = entries.event_id;
+  if (!entry || String(entry.value).trim() === '') {
+    addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entry ? entry.row : '', 'event_id',
+      'event_id is missing, so players cannot tell this event from another one.',
+      'Run setupSheet() to fill it in.');
+    return;
+  }
+  var cfg = configCredentials(entries);
+  if (isCredential(cfg, String(entry.value))) {
+    publicCredential(entry, 'event_id', findings);
+    return;
+  }
+  cfg.event_id = entry.value;
+  if (!eventIdOf(cfg)) {
+    addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entry.row, 'event_id',
+      'event_id is not 8 to 64 letters, digits, and hyphens stored as text, so it is ignored.',
+      'Clear the cell and run setupSheet() to generate one.');
+  }
+}
+
+/** Check a value that players are shown. A blank one is allowed. */
+function inspectPublicText(entries, key, maxLength, findings) {
+  var entry = entries[key];
+  if (!entry || entry.value === '' || entry.value == null) return;
+  var cfg = configCredentials(entries);
+  if (isCredential(cfg, String(entry.value))) {
+    publicCredential(entry, key, findings);
+    return;
+  }
+  cfg[key] = entry.value;
+  if (publicConfigText(cfg, key, maxLength) !== String(entry.value).trim()) {
+    addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entry.row, key,
+      key + ' is not one line of text of at most ' + maxLength +
+      ' characters, so players see it shortened or not at all.',
+      'Shorten it, and format the cell as plain text if Sheets turned it into a date.');
+  }
+}
+
+function publicCredential(entry, key, findings) {
+  addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entry.row, key,
+    key + ' contains one of the tokens. Players are shown this value, so it is not sent.',
+    'Replace it with something that is not a credential.');
 }
 
 function inspectBoundary(entry, key, findings) {
@@ -1875,7 +2132,8 @@ var RESET_DRAIN_MS = LOCK_TIMEOUT_MS + 5000;
  * Archive the finished event and leave the sheet empty for the next one.
  *
  * Claims, Attempts, and Audit are copied to dated tabs, checked against the originals, and
- * only then cleared. Both tokens are replaced and the event window is blanked. Items and Teams
+ * only then cleared. Both tokens and the event id are replaced, and the event name, code, and
+ * window are blanked. Items and Teams
  * are left alone. Run from the Apps Script editor; the confirmation opens in the spreadsheet.
  */
 function startNewEvent() {
@@ -1883,8 +2141,11 @@ function startNewEvent() {
   // Before the lock: Apps Script drops locks while a dialog is open.
   var answer = ui.prompt('Start a new event?',
     'This copies Claims, Attempts, and Audit to dated archive tabs and clears the live ones, ' +
-    'replaces both tokens so every player is disconnected, and blanks event_start and ' +
-    'event_end. Items and Teams are not changed.\n\nType ' + NEW_EVENT_PHRASE + ' to continue.',
+    'replaces both tokens and event_id so every player is disconnected, and blanks ' +
+    'event_name, verification_code, event_start, and event_end. Items and Teams are not changed.' +
+    '\n\nDrops from the old event that have not reached the sheet yet can no longer be ' +
+    'claimed, so wait until late_claim_hours have passed since event_end.' +
+    '\n\nType ' + NEW_EVENT_PHRASE + ' to continue.',
     ui.ButtonSet.OK_CANCEL);
   if (answer.getSelectedButton() !== ui.Button.OK ||
       String(answer.getResponseText()).trim().toUpperCase() !== NEW_EVENT_PHRASE) {
@@ -1909,7 +2170,7 @@ function startNewEvent() {
     (result.leaderboardReady ? '' :
       '\n\nThe Leaderboard could not be refreshed. Run refreshLeaderboard().') +
     '\n\nNext:\n1. Update Items and Teams.\n' +
-    '2. Set event_start and event_end in Config. While they are blank the event is open.\n' +
+    '2. Set event_name, verification_code, event_start, and event_end in Config. While the dates are blank the event is open.\n' +
     '3. Run validateEvent().\n' +
     '4. Send players the new token from Config. The /exec URL has not changed.');
 }
@@ -1932,6 +2193,10 @@ function resetEventLocked(now) {
     var cfg = tables[SHEET_CONFIG].sheet;
     setConfigValue(cfg, 'token', Utilities.getUuid());
     setConfigValue(cfg, 'admin_token', Utilities.getUuid());
+    // With the tokens, so no claim is ever checked against a new token and the old event.
+    setConfigValue(cfg, 'event_id', Utilities.getUuid());
+    setConfigValue(cfg, 'event_name', '');
+    setConfigValue(cfg, 'verification_code', '');
     SpreadsheetApp.flush();
     Utilities.sleep(RESET_DRAIN_MS);
 
@@ -2016,6 +2281,47 @@ function setConfigValue(sh, key, value) {
   if (!found) sh.appendRow([key, value]);
 }
 
+/**
+ * Add the Config rows this version introduced, leaving every value that is already there.
+ *
+ * An event_id is generated only when the cell is blank: replacing one mid-event would make
+ * every connected player's claims belong to a different event.
+ */
+function ensureEventMetadata(sh) {
+  var defaults = { event_id: Utilities.getUuid(), event_name: '', verification_code: '',
+    late_claim_hours: LATE_CLAIM_HOURS };
+  for (var key in defaults) {
+    var row = configRow(sh, key);
+    if (!row) {
+      sh.appendRow([key, '']);
+      row = configRow(sh, key);
+    }
+    var cell = sh.getRange(row, 2);
+    if (String(cell.getValue()).trim() !== '') continue;
+    // Text, so Sheets keeps "0042" as typed and does not turn "2026-01" into a date.
+    if (typeof defaults[key] === 'string') cell.setNumberFormat('@');
+    if (defaults[key] !== '') cell.setValue(defaults[key]);
+  }
+}
+
+/** Add the late-claim column after the last one, for a Claims tab that predates it. */
+function ensureLateColumn(sh) {
+  var headers = sh.getDataRange().getValues()[0] || [];
+  if (headerMap(headers)[LATE_COLUMN] != null) return;
+  var column = headers.length + 1;
+  if (sh.getMaxColumns() < column) sh.insertColumnsAfter(sh.getMaxColumns(), 1);
+  sh.getRange(1, column).setValue(LATE_COLUMN).setFontWeight('bold');
+}
+
+/** The last row holding this key, which is the one readConfig uses, or 0. */
+function configRow(sh, key) {
+  var values = sh.getDataRange().getValues();
+  for (var r = values.length - 1; r >= 1; r--) {
+    if (String(values[r][0]).trim() === key) return r + 1;
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // one-time setup
 // ---------------------------------------------------------------------------
@@ -2038,6 +2344,8 @@ function setupSheet() {
     cfg.appendRow(['event_start', '']);
     cfg.appendRow(['event_end', '']);
   }
+  ensureEventMetadata(cfg);
+  ensureLateColumn(tabs[SHEET_CLAIMS]);
 
   var items = tabs[SHEET_ITEMS];
   if (items.getLastRow() <= 1) {
@@ -2143,6 +2451,8 @@ function upgradeGroupedTiles() {
     // Terminal-rejection ledger. Without it a retry after a lost response is re-evaluated
     // against current state and can return a different answer for the same claim id.
     formatTileIdColumn(ensureTab(SpreadsheetApp.getActiveSpreadsheet(), SHEET_ATTEMPTS));
+    ensureEventMetadata(sheet(SHEET_CONFIG));
+    ensureLateColumn(claims);
 
     SpreadsheetApp.flush();
     setupLeaderboard(sheet(SHEET_LEADERBOARD));
@@ -2151,7 +2461,7 @@ function upgradeGroupedTiles() {
   }
 
   SpreadsheetApp.getUi().alert(
-    'The Attempts ledger is ready. ' +
+    'The Attempts ledger and the event id are ready. ' +
     'Grouped-tile threshold columns were added and existing rows remain one-of-one tiles. ' +
     'Assign the same tile_id, tile_name, points, and required_count to alternative Items rows, ' +
     'then deploy a new version.'

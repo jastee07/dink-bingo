@@ -35,7 +35,8 @@ class BingoErrorsTest {
 
         // Whatever the reason, the player is told plainly that the drop did not count.
         for (String code : new String[] {"bad_token", "lock_timeout", "claim_id_conflict",
-            "bad_claim_id", "rate_limited", "bad_json", "bad_request", "post_required", "unknown_action"}) {
+            "bad_claim_id", "rate_limited", "event_changed", "client_outdated", "backend_outdated",
+            "bad_json", "bad_request", "post_required", "unknown_action"}) {
             String message = BingoErrors.describeClaimError(code);
             assertTrue(message.startsWith("Bingo: "), code + " must read like every other line");
             assertTrue(message.contains("nothing was claimed"),
@@ -132,6 +133,7 @@ class BingoErrorsTest {
         assertTrue(message.contains("Twisted bow"));
         assertTrue(message.contains("not claimed"));
         assertTrue(message.contains("again"), "the retry behaviour must be stated: " + message);
+        assertTrue(message.contains("organizer"), "nothing else will recover it: " + message);
 
         assertTrue(BingoErrors.describeUnresolvedClaim(null).contains("that drop"));
         assertTrue(BingoErrors.describeUnresolvedClaim("  ").contains("that drop"));
@@ -143,7 +145,27 @@ class BingoErrorsTest {
         // same treatment rather than being trusted because it is not the error field.
         String message = BingoErrors.describeUnresolvedClaim("<html>" + repeat("y", 500));
         assertFalse(message.startsWith("<html"));
-        assertTrue(message.length() < 200);
+        assertTrue(message.length() < 280);
+    }
+
+    /** A queued claim is neither claimed nor lost, and the line has to say both. */
+    @Test
+    void aHeldClaimSaysItIsSavedAndWhy() {
+        for (String code : new String[] {null, "lock_timeout", "rate_limited", "bad_token",
+            BingoErrors.OTHER}) {
+            String message = BingoErrors.describeHeldClaim("Twisted bow", code);
+            assertTrue(message.startsWith("Bingo: Twisted bow is not claimed yet."), message);
+            assertTrue(message.contains("saved and will be retried"), message);
+            assertFalse(message.contains("nothing was claimed"), message);
+            assertFalse(message.contains("press Refresh"), message);
+        }
+    }
+
+    @Test
+    void onlyKnownCodesAreKept() {
+        assertEquals("bad_token", BingoErrors.code(" bad_token "));
+        assertEquals(BingoErrors.OTHER, BingoErrors.code("Error: token abc"));
+        assertEquals(BingoErrors.OTHER, BingoErrors.code(null));
     }
 
     private static String repeat(String s, int times) {

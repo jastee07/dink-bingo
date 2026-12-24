@@ -23,6 +23,7 @@ import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -224,6 +225,41 @@ class BingoClientTest {
         assertEquals("board", body.get("action").getAsString());
         assertEquals("secret-token", body.get("token").getAsString());
         assertEquals("Jake", body.get("rsn").getAsString());
+        assertEquals(EventInfo.API_VERSION, body.get("apiVersion").getAsInt());
+
+        // This response names no version, as one from an older deployment does not.
+        assertNull(board.getEvent().getId());
+        assertFalse(board.getEvent().isVersioned());
+        assertNull(board.getEvent().getVerificationCode());
+    }
+
+    @Test
+    void readsTheEventTheBoardBelongsTo() throws Exception {
+        server.enqueue(json("{\"status\":\"ok\",\"apiVersion\":3,\"minClientApiVersion\":2,"
+            + "\"eventId\":\"event-one-0123\",\"eventName\":\"Winter\\nBingo\","
+            + "\"verificationCode\":\"\",\"tiles\":[]}"));
+
+        EventInfo event = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS).getBoard().getEvent();
+
+        assertEquals("event-one-0123", event.getId());
+        assertEquals("Winter Bingo", event.getName());
+        assertTrue(event.isVersioned());
+        assertEquals("", event.getVerificationCode(), "blank is not the same as unsupported");
+    }
+
+    /** A newer backend may load a board this client would misread, so its minimum is honoured. */
+    @Test
+    void refusesABackendThatNeedsANewerClient() throws Exception {
+        server.enqueue(json("{\"status\":\"ok\",\"apiVersion\":9,\"minClientApiVersion\":9,"
+            + "\"tiles\":[]}"));
+
+        BoardResult result = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS);
+
+        assertFalse(result.isSuccess());
+        assertEquals("client_outdated", result.getBackendError());
+        assertEquals("backend_outdated", EventInfo.incompatibility(1, 0));
+        assertNull(EventInfo.incompatibility(0, 0), "an unversioned backend is still supported");
+        assertNull(EventInfo.incompatibility(9, EventInfo.API_VERSION));
     }
 
     @Test
@@ -256,6 +292,20 @@ class BingoClientTest {
         assertEquals(new TeamStandings(7, Arrays.asList(
             new TeamStandings.Row(1, "Zed", 5, 2, 3, false),
             new TeamStandings.Row(2, "Bravo", 3, 1, 4, true))), board.getStandings());
+    }
+
+    /** The event and the team views arrive in one response, and neither may displace the other. */
+    @Test
+    void keepsTheEventAndTheTeamViewsOfOneResponse() throws Exception {
+        server.enqueue(json("{\"status\":\"ok\",\"apiVersion\":3,\"minClientApiVersion\":2,"
+            + "\"eventId\":\"event-one-0123\",\"team\":\"Bravo\",\"eventOpen\":true,\"tiles\":[],"
+            + "\"activity\":[],\"standings\":{\"teamCount\":4,\"teams\":[]}}"));
+
+        BingoBoard board = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS).getBoard();
+
+        assertEquals("event-one-0123", board.getEvent().getId());
+        assertEquals(Collections.emptyList(), board.getActivity());
+        assertEquals(4, board.getStandings().getTeamCount());
     }
 
     /** An older backend is not the same as a team that has done nothing. */
@@ -399,6 +449,18 @@ class BingoClientTest {
             new JsonParser().parse(first).getAsJsonObject().get("claimId").getAsString(),
             new JsonParser().parse(second).getAsJsonObject().get("claimId").getAsString()
         );
+    }
+
+    /** The queue spaces its own retries out, and each request can count against the claim cap. */
+    @Test
+    void aSingleSubmissionIsNotRetried() throws Exception {
+        server.enqueue(new MockResponse().setResponseCode(503));
+        server.enqueue(json("{\"status\":\"error\",\"error\":\"lock_timeout\",\"retryable\":true}"));
+
+        assertNull(client.submitClaimOnce(claim()).get(5, TimeUnit.SECONDS));
+        assertEquals("lock_timeout",
+            client.submitClaimOnce(claim()).get(5, TimeUnit.SECONDS).getError());
+        assertEquals(2, server.getRequestCount());
     }
 
     @Test

@@ -15,7 +15,7 @@ const sheets = {
   ],
   Claims: [
     ["team", "tile_id", "tile_name", "item_id", "item_name", "rsn", "claimed_at",
-      "claim_id", "source", "progress_after", "completed_tile"]
+      "claim_id", "source", "progress_after", "completed_tile", "late_drop_at"]
   ],
   Audit: [
     ["ts", "rsn", "item_id", "result", "notes", "raw_payload", "tile_id"]
@@ -1999,7 +1999,13 @@ function organizerWorld(tabs) {
     Utilities: {
       getUuid: () => "00000000-0000-4000-8000-" + String(++world.uuid).padStart(12, "0"),
       parseDate: context.Utilities.parseDate,
-      formatDate: () => "2026-01-20 12.00.00",
+      formatDate(date, zone, format) {
+        assert.strictEqual(zone, "America/New_York", "times are written in the sheet's zone");
+        // Winter dates, when that zone is UTC-05:00.
+        return format.endsWith(" z") ?
+          new Date(date.getTime() - 5 * 60 * 60 * 1000).toISOString().slice(0, 16)
+            .replace("T", " ") + " EST" : "2026-01-20 12.00.00";
+      },
       sleep(ms) {
         events.push("sleep");
         world.sleep = { ms, held: world.held };
@@ -2021,6 +2027,7 @@ function organizerWorld(tabs) {
 
 const PLAYER_TOKEN = "player-secret-0123456789";
 const ADMIN_TOKEN = "admin-secret-0123456789";
+const EVENT_ID = "event-one-0123";
 const claimedOn = new Date("2026-01-10T15:00:00Z");
 
 function eventTabs() {
@@ -2034,7 +2041,7 @@ function eventTabs() {
     ],
     Teams: [["rsn", "team"], ["Jake", "Team One"], ["Sam", "Team One"], ["Alex", "Team Two"]],
     Claims: [
-      sheets.Claims[0].slice(),
+      Array.from(context.SHEET_HEADERS.Claims),
       ["Team One", "whip", "Whip", 4151, "Abyssal whip", "Jake", claimedOn, "claim-a", "'=x", 1, true],
       ["Team One", "dye", "Any two dyes", 26807, "Green dye", "Sam", claimedOn, "claim-b", "", 1, false]
     ],
@@ -2045,7 +2052,8 @@ function eventTabs() {
     ],
     Config: [
       ["key", "value"], ["token", PLAYER_TOKEN], ["admin_token", ADMIN_TOKEN],
-      ["event_start", "2026-01-10 10:00"], ["event_end", "2999-01-10 10:00"]
+      ["event_start", "2026-01-10 10:00"], ["event_end", "2999-01-10 10:00"],
+      ["event_id", EVENT_ID]
     ]
   };
 }
@@ -2114,7 +2122,7 @@ assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no eve
   ["short token", t => { t.Config[1][1] = "bingo"; }, "WARNING", "Config", 2, "token"],
   ["shared token", t => { t.Config[2][1] = PLAYER_TOKEN; }, "ERROR", "Config", 3, "admin_token"],
   ["duplicate key", t => t.Config.push(["token", "another-secret-0123456789"]),
-    "WARNING", "Config", 6, "token"],
+    "WARNING", "Config", 7, "token"],
   ["unreadable start", t => { t.Config[3][1] = "01/10/2026"; },
     "ERROR", "Config", 4, "event_start"],
   ["reversed window", t => { t.Config[4][1] = "2026-01-09 10:00"; },
@@ -2122,9 +2130,33 @@ assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no eve
   ["finished event", t => { t.Config[4][1] = "2026-01-11 10:00"; },
     "WARNING", "Config", 5, "event_end"],
   ["retired webhook", t => t.Config.push(["discord_webhook", "https://discord.invalid/hook"]),
-    "WARNING", "Config", 6, "discord_webhook"],
+    "WARNING", "Config", 7, "discord_webhook"],
+  ["missing event id", t => t.Config.pop(), "WARNING", "Config", "", "event_id"],
+  ["blank event id", t => { t.Config[5][1] = ""; }, "WARNING", "Config", 6, "event_id"],
+  ["malformed event id", t => { t.Config[5][1] = "event one!"; }, "ERROR", "Config", 6, "event_id"],
+  ["admin token as event id", t => { t.Config[5][1] = ADMIN_TOKEN; },
+    "ERROR", "Config", 6, "event_id"],
+  ["token in the event name", t => t.Config.push(["event_name", "Join with " + PLAYER_TOKEN]),
+    "ERROR", "Config", 7, "event_name"],
+  ["oversized event name", t => t.Config.push(["event_name", "x".repeat(61)]),
+    "WARNING", "Config", 7, "event_name"],
+  ["event name read as a date", t => t.Config.push(["event_name", claimedOn]),
+    "WARNING", "Config", 7, "event_name"],
+  ["admin token as the code", t => t.Config.push(["verification_code", ADMIN_TOKEN]),
+    "ERROR", "Config", 7, "verification_code"],
+  ["oversized code", t => t.Config.push(["verification_code", "x".repeat(25)]),
+    "WARNING", "Config", 7, "verification_code"],
+  ["code read as a date", t => t.Config.push(["verification_code", claimedOn]),
+    "WARNING", "Config", 7, "verification_code"],
+  ["unreadable late window", t => t.Config.push(["late_claim_hours", "a day"]),
+    "ERROR", "Config", 7, "late_claim_hours"],
+  ["oversized late window", t => t.Config.push(["late_claim_hours", 169]),
+    "ERROR", "Config", 7, "late_claim_hours"],
+  ["no late column", t => t.Claims[0].pop(), "WARNING", "Claims", 1, "late_drop_at"],
+  ["late claim to review", t => t.Claims[1].push(claimedOn),
+    "WARNING", "Claims", 2, "late_drop_at"],
   ["retired announce flag", t => t.Config.push(["announce_from_backend", true]),
-    "WARNING", "Config", 6, "announce_from_backend"]
+    "WARNING", "Config", 7, "announce_from_backend"]
 ].forEach(([label, change, severity, sheetName, row, field]) => {
   const found = findingsFor(change);
   assert.deepStrictEqual(
@@ -2218,6 +2250,11 @@ assert.strictEqual(fresh.sleep.held, true, "the lock is held through the wait");
 assert(fresh.sleep.ms > fresh.context.LOCK_TIMEOUT_MS,
   "a claim that checked the old token must give up on the lock before the reset releases it");
 assert.strictEqual(fresh.held, false, "the lock is released");
+assert.notStrictEqual(fresh.config("event_id")[0], EVENT_ID, "a new event has a new id");
+assert(!fresh.config("token").concat(fresh.config("admin_token"))
+  .includes(fresh.config("event_id")[0]), "the event id is not a credential");
+assert.deepStrictEqual(fresh.config("event_name"), [""], "the old name is not carried over");
+assert.deepStrictEqual(fresh.config("verification_code"), [""], "nor is the old code");
 const newTokens = fresh.config("token").concat(fresh.config("admin_token"));
 assert.strictEqual(newTokens.length, 3);
 assert.strictEqual(newTokens[0], newTokens[1], "a duplicate row cannot keep an old token");
@@ -2241,6 +2278,17 @@ const firstClaim = claimWith(newTokens[0]);
 assert.strictEqual(firstClaim.status, "claimed");
 assert(!firstClaim.replay, "an old claim id does not replay into the new event");
 assert.strictEqual(fresh.rows("Claims").length, 2);
+
+// Even with the new token, a claim held over from the old event is refused.
+const carriedOver = output(fresh.context.handleClaim({
+  token: newTokens[0], rsn: "Sam", itemId: 26807, claimId: "claim-old", eventId: EVENT_ID
+}));
+assert.deepStrictEqual(carriedOver, { status: "error", error: "event_changed", retryable: false });
+assert.strictEqual(fresh.rows("Claims").length, 2, "an old event's claim adds no row");
+assert.strictEqual(output(fresh.context.handleClaim({
+  token: newTokens[0], rsn: "Sam", itemId: 26807, claimId: "claim-new",
+  eventId: fresh.config("event_id")[0]
+})).status, "progress");
 
 // Running it on an already empty sheet makes no archive tabs.
 const twice = worldWith(t => history.forEach(name => t[name].splice(1)));
@@ -2294,6 +2342,192 @@ assert.throws(() => interrupted.context.startNewEvent(), /history is safe in: Cl
 assert.strictEqual(interrupted.held, false);
 assert.deepStrictEqual(interrupted.config("event_end"), ["2999-01-10 10:00"]);
 assert(!interrupted.config("token").includes(PLAYER_TOKEN));
+
+// ---------------------------------------------------------------------------
+// Event identity and version negotiation (#51).
+// ---------------------------------------------------------------------------
+
+const boardOf = (world, request) => output(world.context.handleBoard(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Jake" }, request)));
+const claimTo = (world, request) => output(world.context.handleClaim(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Alex", itemId: 4151, claimId: "claim-n" }, request)));
+
+const named = worldWith(t => t.Config.push(["event_name", "  Winter\n Bingo "]));
+const namedBoard = boardOf(named, { apiVersion: 3 });
+assert.strictEqual(namedBoard.eventId, EVENT_ID);
+assert.strictEqual(namedBoard.eventName, "Winter Bingo");
+assert.strictEqual(namedBoard.apiVersion, named.context.API_VERSION);
+assert.strictEqual(namedBoard.minClientApiVersion, named.context.MIN_CLIENT_API_VERSION);
+assert.strictEqual(boardOf(named).eventId, EVENT_ID, "the id is stable, and old clients still load");
+
+// A credential pasted into a row players are shown is withheld.
+const leaky = worldWith(t => {
+  t.Config[5][1] = ADMIN_TOKEN;
+  t.Config.push(["event_name", "admin is " + ADMIN_TOKEN]);
+});
+const leakyBoard = boardOf(leaky);
+assert.strictEqual(leakyBoard.eventId, null);
+assert.strictEqual(leakyBoard.eventName, "");
+assert(!JSON.stringify(leakyBoard).includes(ADMIN_TOKEN));
+
+// An unusable id cannot confirm a claim that names one, but a legacy client still claims.
+assert.strictEqual(claimTo(leaky, { eventId: EVENT_ID }).error, "event_changed");
+assert.strictEqual(claimTo(leaky).status, "claimed");
+
+// The mismatch is audited, adds no claim, and is not recorded as the claim id's answer.
+const mismatched = worldWith();
+assert.strictEqual(claimTo(mismatched, { eventId: "event-two-0123" }).error, "event_changed");
+assert.strictEqual(mismatched.rows("Claims").length, 3);
+assert.strictEqual(mismatched.rows("Attempts").length, 2);
+assert.strictEqual(mismatched.rows("Audit")[2][3], "event_changed");
+assert.strictEqual(claimTo(mismatched, { eventId: EVENT_ID }).status, "claimed");
+assert.strictEqual(claimTo(mismatched, { eventId: EVENT_ID }).replay, true);
+
+// Raising the minimum turns older clients away by name, on both requests and after the token.
+const strict = worldWith();
+strict.context.MIN_CLIENT_API_VERSION = 3;
+[boardOf(strict), claimTo(strict), claimTo(strict, { apiVersion: 2 })].forEach(answer => {
+  assert.strictEqual(answer.error, "client_outdated");
+  assert.strictEqual(answer.minClientApiVersion, 3);
+});
+assert.strictEqual(boardOf(strict, { token: "wrong" }).error, "bad_token");
+assert.strictEqual(boardOf(strict, { apiVersion: 3 }).status, "ok");
+assert.strictEqual(strict.rows("Claims").length, 3);
+
+// The setup and upgrade helpers fill in what is missing and nothing else.
+["setupSheet", "upgradeGroupedTiles"].forEach(helper => {
+  const old = worldWith(t => {
+    t.Config.pop();
+    t.Claims[0].pop();
+  });
+  // The workbook stub has no whole-column ranges, which only the formatting steps use.
+  const items = old.tabs.get("Items"), claims = old.tabs.get("Claims");
+  [items, claims].forEach(sh => {
+    const real = sh.getRange;
+    sh.getRange = (a, ...rest) => /^[A-Z]:[A-Z]$/.test(a) ?
+      { setNumberFormat() {} } : real(a, ...rest);
+  });
+  old.context[helper]();
+  const generated = old.config("event_id")[0];
+  assert(old.context.EVENT_ID_PATTERN.test(generated), helper + " generates an id");
+  assert.strictEqual(old.config("token")[0], PLAYER_TOKEN, helper + " leaves the token alone");
+  assert.deepStrictEqual(old.config("late_claim_hours"), [24]);
+  assert.strictEqual(old.rows("Claims")[0][11], "late_drop_at", helper + " adds the late column");
+  assert.strictEqual(old.held, false);
+  old.context[helper]();
+  assert.deepStrictEqual(old.config("event_id"), [generated], helper + " keeps an existing id");
+});
+
+// The verification code (#50) comes from Config, bounded, and is never a credential.
+const codeFor = value => boardOf(worldWith(t => {
+  if (value !== undefined) t.Config.push(["verification_code", value]);
+})).verificationCode;
+[
+  ["SUMMER26", "SUMMER26"], ["  Red \n Fox ", "Red Fox"], [2026, "2026"], ["", ""],
+  [undefined, ""], ["x".repeat(500), "x".repeat(24)], [claimedOn, ""],
+  [PLAYER_TOKEN, ""], ["code " + ADMIN_TOKEN, ""]
+].forEach(([configured, sent]) => {
+  assert.strictEqual(codeFor(configured), sent, "verification_code " + configured);
+});
+const recoded = worldWith(t => t.Config.push(["verification_code", "FIRST"]));
+recoded.tabs.get("Config").cells[6][1] = "SECOND";
+assert.strictEqual(boardOf(recoded).verificationCode, "SECOND", "an edit shows on the next board");
+assert.strictEqual(boardOf(recoded, { token: "wrong" }).verificationCode, undefined);
+
+// ---------------------------------------------------------------------------
+// Late claims (#43): a drop from before event_end that reaches the backend after it.
+// ---------------------------------------------------------------------------
+
+const HOUR = 60 * 60 * 1000;
+const windowEnd = new Date(Date.now() - HOUR);
+const windowStart = new Date(Date.now() - 48 * HOUR);
+const endedWorld = change => worldWith(t => {
+  t.Config[3][1] = windowStart;
+  t.Config[4][1] = windowEnd;
+  if (change) change(t);
+});
+const inTime = windowEnd.getTime() - 60 * 1000;
+const lateClaim = overrides => Object.assign(
+  { eventId: EVENT_ID, droppedAt: inTime, claimId: "late-1" }, overrides);
+
+const ended = endedWorld();
+const acceptedLate = claimTo(ended, lateClaim());
+assert.strictEqual(acceptedLate.status, "claimed");
+assert.strictEqual(acceptedLate.late, true, "the client is told, so it can label the post");
+const lateRow = ended.rows("Claims")[3];
+assert.strictEqual(lateRow[11].getTime(), inTime, "the row is marked with the reported time");
+assert(lateRow[6].getTime() > windowEnd.getTime(), "claimed_at stays the time it was recorded");
+const inTimeEst = ended.context.sheetTime(new Date(inTime));
+assert(/^\d{4}-\d\d-\d\d \d\d:\d\d EST$/.test(inTimeEst));
+assert(ended.rows("Audit")[2][4].startsWith("LATE CLAIM, drop reported at " + inTimeEst));
+assert.strictEqual(acceptedLate.dropTime, inTimeEst, "the post can use the sheet's time zone");
+const lateReplay = claimTo(ended, lateClaim());
+assert.deepStrictEqual(
+  [lateReplay.status, lateReplay.replay, lateReplay.late, lateReplay.dropTime],
+  ["claimed", true, true, inTimeEst]);
+assert.strictEqual(ended.rows("Claims").length, 4);
+assert.strictEqual(claimTo(ended, lateClaim({ claimId: "late-2" })).late, false,
+  "a duplicate is not a late claim");
+assert(Array.from(ended.context.collectEventFindings(new Date())).some(f =>
+  f.sheet === "Claims" && f.row === 4 && f.field === "late_drop_at"), "it is listed for review");
+
+// The boundaries are inclusive, as the event window is.
+[windowEnd.getTime(), windowStart.getTime()].forEach(droppedAt =>
+  assert.strictEqual(claimTo(endedWorld(), lateClaim({ droppedAt })).status, "claimed"));
+
+// Everything else stays closed, says why in Audit, and keeps that answer.
+[
+  ["after the end", { droppedAt: windowEnd.getTime() + 1 }, /outside the event/],
+  ["before the start", { droppedAt: windowStart.getTime() - 1 }, /outside the event/],
+  ["in the future", { droppedAt: Date.now() + HOUR }, /outside the event/],
+  ["no drop time", { droppedAt: undefined }, /no event id or drop time/],
+  ["a text drop time", { droppedAt: String(inTime) }, /no event id or drop time/],
+  ["no event id", { eventId: undefined }, /no event id or drop time/],
+  ["past the grace period", {}, /more than 0.5 hours/, 0.5],
+  ["late claims off", {}, /more than 0 hours/, 0]
+].forEach(([label, overrides, reason, hours]) => {
+  const world = endedWorld(t => {
+    if (hours !== undefined) t.Config.push(["late_claim_hours", hours]);
+  });
+  assert.strictEqual(claimTo(world, lateClaim(overrides)).status, "event_closed", label);
+  assert.strictEqual(world.rows("Claims").length, 3, label);
+  assert(reason.test(world.rows("Audit")[2][4]), label + ": " + world.rows("Audit")[2][4]);
+  // A drop that could be decided by hand leaves everything needed for that.
+  if (typeof lateClaim(overrides).droppedAt === "number" && lateClaim(overrides).eventId) {
+    assert(/^NOT COUNTED, drop reported at .* EST: /.test(world.rows("Audit")[2][4]), label);
+    assert(world.rows("Audit")[2][5].includes("droppedAt"), label);
+    assert.strictEqual(world.rows("Attempts")[2][1], "alex", label);
+  }
+  if (hours !== undefined) world.tabs.get("Config").cells[6][1] = 24;
+  const again = claimTo(world, lateClaim(overrides));
+  assert.deepStrictEqual([again.status, again.replay], ["event_closed", true], label);
+});
+assert.strictEqual(claimTo(endedWorld(), lateClaim({ eventId: "event-two-0123" })).error,
+  "event_changed");
+
+// Before the start nothing is late, and while the event is open the reported time is ignored.
+const early = worldWith(t => { t.Config[3][1] = new Date(Date.now() + HOUR); });
+assert.strictEqual(claimTo(early, lateClaim()).status, "event_closed");
+const live = claimTo(worldWith(), lateClaim({ droppedAt: Date.now() + 9 * HOUR }));
+assert.deepStrictEqual([live.status, live.late], ["claimed", false]);
+
+// A sheet that cannot mark the row answers with an error the client retries, not a rejection.
+const unmarked = endedWorld(t => t.Claims[0].pop());
+const viaPost = request => output(unmarked.context.doPost({ postData: { contents: JSON.stringify(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Alex", itemId: 4151 }, request)) } }));
+assert(/run setupSheet/.test(viaPost(lateClaim()).error));
+assert.strictEqual(unmarked.rows("Attempts").length, 2);
+unmarked.context.ensureLateColumn(unmarked.tabs.get("Claims"));
+assert.strictEqual(viaPost(lateClaim()).status, "claimed");
+
+// The mark lands under its header even when the organizer added a column first.
+const widened = endedWorld(t => {
+  t.Claims[0].pop();
+  t.Claims[0].push("my notes", "late_drop_at");
+});
+assert.strictEqual(claimTo(widened, lateClaim()).status, "claimed");
+assert.deepStrictEqual(widened.rows("Claims")[3].slice(11).map(String),
+  ["", String(new Date(inTime))]);
 
 // Neither tool is reachable from the public web app.
 const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("function handleBoard"));

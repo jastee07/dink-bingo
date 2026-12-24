@@ -13,8 +13,9 @@ and the final `claimed` contribution.
    `Items`, `Teams`, `Claims`, `Attempts`, `Audit`, `Config`, and `Leaderboard` tabs and generates a
    `token` and `admin_token`. Every `tile_id` column is formatted as plain text, so a tile id
    like `007` stays `007` instead of becoming `7` and no longer matching its `Items` row.
-   Re-running `setupSheet` later is safe: it never rewrites a header row and never touches a
-   tab that already has data.
+   Re-running `setupSheet` later is safe: it never rewrites a header row and never changes a
+   value that is already there. It only adds what is missing: `Config` rows such as `event_id`, and
+   the `late_drop_at` column at the end of `Claims`.
 4. Fill in `Items` using
    `tile_id`, `tile_name`, `item_id`, `item_name`, `points`, `required_count`, `notes`.
    Each accepted item is a row. Alternatives share a tile id/name, points, and required count.
@@ -45,6 +46,10 @@ and the final `claimed` contribution.
    values use the spreadsheet timezone; ISO 8601 text must include `Z` or an explicit UTC
    offset. Start and end are inclusive, and invalid or reversed boundaries reject requests
    instead of opening the event.
+
+   Optionally set `event_name`, which players see in their **System check**, and
+   `verification_code`, up to 24 characters, which appears in the screenshot overlay. Leave the generated
+   `event_id` alone; see [Event identity and versions](#event-identity-and-versions).
 
    The backend does not post to Discord. Announcements come from each player's client through
    Dink, because only the client can screenshot the drop.
@@ -83,8 +88,8 @@ and the top of the tab say `READY` or `NOT READY`.
 | All | Tabs and columns are present and in order |
 | `Items` | Blank or malformed cells, repeated item ids, rows of one tile that disagree, more required items than options |
 | `Teams` | Repeated players, half-filled rows, team names that differ only in case or spacing |
-| `Claims` | Tiles, items, and teams that no longer exist, repeated contributions and claim ids |
-| `Config` | Missing, malformed, short, or shared tokens, unreadable or reversed event dates, retired settings |
+| `Claims` | Tiles, items, and teams that no longer exist, repeated contributions and claim ids, late claims to review |
+| `Config` | Missing, malformed, short, or shared tokens, a missing or unusable `event_id`, a token pasted into a row players can see, unreadable or reversed event dates, an unusable `late_claim_hours`, retired settings |
 | `Leaderboard` | Missing or broken formulas |
 
 An **error** makes requests fail or gives wrong results. A **warning** does not stop the event but
@@ -98,14 +103,16 @@ confirmation opens in the spreadsheet; type `NEW EVENT` to continue.
 
 **Before you run it:** the `Leaderboard` is calculated from the live tabs, so it empties too. If you
 want to keep the final standings or the old board, use **File → Make a copy** first. Do not run it
-during an event: it disconnects every player.
+during an event: it disconnects every player. Wait until `late_claim_hours` have passed since
+`event_end`, because drops still on their way from the old event cannot be claimed afterwards.
 
 It then:
 
 1. Checks that the tabs and columns are intact, and stops if they are not.
 2. Copies `Claims`, `Attempts`, and `Audit` to tabs named like `Claims 2026-01-20 12.00.00`, and
    compares each copy with the original. A tab with no rows is skipped.
-3. Replaces `token` and `admin_token`.
+3. Replaces `token`, `admin_token`, and `event_id`, and blanks `event_name` and
+   `verification_code`.
 4. Waits about ten seconds, so a claim already in progress with the old token cannot reach the new
    event.
 5. Clears the rows of the three live tabs, keeping headers and formats.
@@ -119,7 +126,7 @@ the tokens each time.
 **Afterwards:**
 
 1. Update `Items` and `Teams`.
-2. Set `event_start` and `event_end`. While they are blank, the event is open to anyone who has
+2. Set `event_name`, a new `verification_code`, `event_start`, and `event_end`. While the dates are blank, the event is open to anyone who has
    the new token.
 3. Run `validateEvent`.
 4. Send players the new `token` from `Config`. The `/exec` URL is the same and you do not need to
@@ -127,13 +134,67 @@ the tokens each time.
 
 Both functions work only from the Apps Script editor. The web app cannot reach them.
 
+## Event identity and versions
+
+`event_id` in `Config` names the event. It is generated for you, sent to every player with the
+board, and is not a credential. Each claim carries the id of the board it was matched against, and
+a claim for a different event is refused with `event_changed` and writes no `Claims` row. This is
+what keeps a delayed claim from one event out of the next one on the same Sheet.
+
+Use `startNewEvent` to change it. If you reuse a sheet by hand, or start a new event in a copy made
+with **File → Make a copy**, clear the `event_id` cell and run `setupSheet` to generate a new one.
+Do not change it during an event: claims from players who have not refreshed are then refused.
+
+Board responses also carry `apiVersion` and `minClientApiVersion`, so an outdated plugin or script
+is named as such instead of looking like a connection problem.
+
+| Plugin | Script | What happens |
+| --- | --- | --- |
+| Current | Current | Claims are tied to the event id |
+| Older (no version) | Current | Works. Claims are tied to the event token only |
+| Current | Older (no version) | Works. **System check** warns that the script is older |
+| Below `MIN_CLIENT_API_VERSION` | Any | Refused with `client_outdated`; the player is told to update |
+
+Both older pairings work, so you can deploy the script first and let players update when they can.
+There is no end date for this. If a later change makes old plugins unsafe, raising
+`MIN_CLIENT_API_VERSION` in `Code.gs` ends it.
+
+## Late claims
+
+A claim that arrives after `event_end` still counts if the drop happened before it. This covers a
+player whose connection was down, or who closed the client before the claim went through. All of these
+must hold:
+
+- The claim names this event's `event_id`. A drop from another event is never accepted.
+- It arrives within `late_claim_hours` of `event_end`. The default is 24, and the maximum 168. `0`
+  turns late claims off.
+- The drop time the client reports is not before `event_start` or after `event_end`.
+
+Anything else gets `event_closed` and no progress or points, but the drop is still recorded for
+review: its `Audit` row has the player, the item, and a note such as `NOT COUNTED, drop reported at
+2026-01-10 11:58 EST: received more than 24 hours after event_end`. To count it after all, add a
+`Claims` row by hand.
+
+The client sends the drop time as an absolute instant, so the player's time zone does not matter. The
+sheet and the Discord post show it in the spreadsheet's time zone.
+
+**The drop time comes from the player's computer and proves nothing.** Anyone with the event token can
+send a false one, so a late claim needs a person to look at it. Every accepted one has the reported
+time in the `late_drop_at` column of `Claims`, `LATE CLAIM` in its `Audit` row, and a line in the
+`validateEvent` report. The Discord post is labelled too, but its screenshot was taken when the claim
+arrived. The plugin saves a picture at the drop on the player's computer; ask for that, and use `unclaim` for a row that should not count.
+
+While the event is open the reported time is ignored, so a wrong clock cannot cost anyone a drop. A
+`Claims` tab without the `late_drop_at` column refuses late claims with an error the client retries;
+run `setupSheet` to add it, and they arrive on the next try.
+
 ## Endpoints
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `?action=ping` | Liveness check, no auth |
-| `POST` | body `{action:"board", token, rsn}` | The caller's team, remaining count, every tile with its claim state, and the [team views](#team-views) |
-| `POST` | body `{token, rsn, itemId, itemName, source, claimId}` | Attempt a claim |
+| `POST` | body `{action:"board", token, rsn, apiVersion?}` | The event id, name, verification code, and version, the caller's team, remaining count, every tile with its claim state, and the [team views](#team-views) |
+| `POST` | body `{token, rsn, itemId, itemName, source, claimId, eventId?, droppedAt?, apiVersion?}` | Attempt a claim. `droppedAt` is in epoch milliseconds |
 | `POST` | body `{action:"unclaim", admin_token, team, tile_id, item_id?}` | Admin undo for one contributed item, or the whole tile when `item_id` is omitted |
 
 Claim responses: `progress`, `claimed`, `duplicate`, `not_on_board`, `not_on_team`,
@@ -142,7 +203,8 @@ failures do not.
 
 The client uses `eventOpen` from each board refresh to avoid submitting drops outside the
 window. The backend checks the same window again while holding the claim lock immediately
-before any new `Claims` row is written, so a stale client cannot count an out-of-window drop.
+before any new `Claims` row is written, so a stale client cannot count an out-of-window drop. The
+one exception is a [late claim](#late-claims).
 Retries of a claim already committed inside the window may still return that original result
 after the end; they never create another claim.
 
@@ -229,9 +291,11 @@ A new drop of the same item gets a new claim id, so it is evaluated against curr
 normal. The ledger only ever pins a retry of the *same* operation.
 
 When the original HTTP response is lost after the Sheet committed the claim, that replay is
-the first successful response the client sees, so the running client sends one Dink request.
-If RuneLite exits during that ambiguity window, the Sheet still owns the claim but no system
-can prove whether Discord received the announcement; the Sheet remains the authoritative record.
+the first successful response the client sees, so the client sends one Dink request.
+If RuneLite exits during that ambiguity window, the client still has the claim saved, sends it again
+after the next login, and announces the replay. If the client crashed between announcing the claim and
+saving that it had, that is a second post for one `Claims` row; the Sheet remains the authoritative
+record.
 
 ## Smoke tests
 
@@ -315,17 +379,20 @@ For every existing sheet using the original one-item schema:
    `setupSheet` rather than by `upgradeGroupedTiles`. Only that combination left the tab's
    `tile_id` column unformatted, where a tile id with a leading zero is stored as a number.
    Re-running is safe and changes nothing else.
-5. Run `scrubLegacySensitiveData` if the sheet received pre-security-hardening claims.
-6. Replace both `token` and `admin_token` if that security scrub was needed.
-7. Give participants only the current player token.
-8. Delete the retired `account_hash` column from `Claims` if it is there. New rows are written by
+5. Confirm `Config` has an `event_id` and `Claims` has a `late_drop_at` column. Both functions above
+   add them when they are missing and never replace a value. Without them everything still works, but
+   claims are not tied to an event and none are accepted after `event_end`.
+6. Run `scrubLegacySensitiveData` if the sheet received pre-security-hardening claims.
+7. Replace both `token` and `admin_token` if that security scrub was needed.
+8. Give participants only the current player token.
+9. Delete the retired `account_hash` column from `Claims` if it is there. New rows are written by
    position, so leaving it puts `progress_after` and `completed_tile` under the wrong headers.
-8. Delete the `announce_from_backend` and `discord_webhook` rows from `Config` if they are
+10. Delete the `announce_from_backend` and `discord_webhook` rows from `Config` if they are
    present. The backend no longer reads either one, and leaving a live webhook URL sitting in
    the sheet is a credential you are not using. Rotate that webhook in Discord if it was ever
    populated. Players who relied on backend announcements need Dink configured instead; see
    [`SETUP.md`](../SETUP.md).
-9. Deploy a new web-app version and update players to the threshold-capable plugin build
+11. Deploy a new web-app version and update players to the threshold-capable plugin build
    together.
    The `/exec` URL stays the same.
 
@@ -367,7 +434,7 @@ fail. Repair it one of two ways:
 
 The `Leaderboard` tab shows the same check in **Claims integrity** next to the team table, so
 you can spot the problem without reading an error response. Players see the reason in the
-sidebar, and the plugin keeps retrying, so a claim in flight during the repair still lands.
+sidebar, and the plugin keeps the claim and retries it, so a drop during the repair still lands.
 
 ## Trust model
 
@@ -377,8 +444,9 @@ board lookup or claim.
 
 A `Claims` row without a matching Dink screenshot is not proof of a drop: any token holder can
 send a claim for any rostered RSN, and the backend cannot check that the loot happened. See
-[what a claim proves](../README.md#what-a-claim-proves). Stronger verification codes are tracked
-in [#50](https://github.com/jastee07/dink-bingo/issues/50).
+[what a claim proves](../README.md#what-a-claim-proves). `verification_code` helps match a
+screenshot to the event. It is shown to every player, so it is not a credential and proves nothing
+on its own.
 
 The mitigations are visibility and reversibility:
 
@@ -413,7 +481,7 @@ execution log. The attempted credential, the caller, and the request body are ne
 Check **Executions** in the Apps Script editor if players report `bad_token`; a burst there
 usually means the distributed event token no longer matches `Config`.
 
-Authenticated rejections — `bad_request`, `event_closed`, `not_on_team`, `not_on_board`, and
+Authenticated rejections — `bad_request`, `event_changed`, `event_closed`, `not_on_team`, `not_on_board`, and
 `duplicate` — are still audited, up to the claim cap below, because they come from someone who already holds the
 event token and are the rejections an organizer actually needs to investigate.
 
@@ -435,14 +503,15 @@ to the Apps Script execution log.
   around the cap.
 - Retries of a claim that was let through are not counted again, up to 8 attempts, so a retry
   after a lost response still replays the original outcome.
+- The plugin keeps a refused claim and tries again in a later window. It saves at most 25 claims, so a
+  full queue fits in one window after an outage.
 - Malformed claims count, because each one is audited.
 - The counters live in the script cache and are approximate: simultaneous requests can slightly
   exceed the cap. If the cache is unavailable, claims go through.
 
 The cap limits damage; it does not prove who is calling. Anyone with the event token can send
 claims under another player's name and use up that player's allowance. If that happens, rotate
-`token` and redistribute it. A drop refused by the cap is not recorded, so add it by hand once you
-have checked the screenshot.
+`token` and redistribute it. A drop refused by the cap is not recorded until a retry gets through.
 
 To change the limit, edit `CLAIM_CAP` and `CLAIM_CAP_WINDOW_MS` at the top of `Code.gs` and
 redeploy.
