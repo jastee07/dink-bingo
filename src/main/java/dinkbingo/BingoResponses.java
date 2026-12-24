@@ -51,8 +51,45 @@ public class BingoResponses {
         boolean eventOpen;
         @Nullable
         List<BoardTile> tiles;
+        /** Absent from a backend deployed before this field existed. */
+        @Nullable
+        List<BoardActivity> activity;
+        /** Absent from a backend deployed before this field existed. */
+        @Nullable
+        BoardStandings standings;
         @Nullable
         String error;
+    }
+
+    @Data
+    public static class BoardStandings {
+        int teamCount;
+        @Nullable
+        List<BoardStanding> teams;
+    }
+
+    @Data
+    public static class BoardStanding {
+        int rank;
+        String team;
+        int points;
+        int completed;
+        int remaining;
+        boolean yours;
+    }
+
+    @Data
+    public static class BoardActivity {
+        int itemId;
+        String itemName;
+        String tileName;
+        @Nullable
+        String claimedBy;
+        @Nullable
+        String claimedAt;
+        int progress;
+        int required;
+        boolean completed;
     }
 
     @Data

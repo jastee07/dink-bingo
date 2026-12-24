@@ -173,6 +173,47 @@ event, and clears them. So does the organizer starting a new event on the same U
 When filters hide everything, the sidebar says so rather than showing an empty list, and the
 strip reads `Filters — on` even while it is folded away.
 
+### Recent activity
+
+The **Activity** tab above the team summary lists your team's 15 newest contributions, newest
+first. It comes with the ordinary board refresh, so it is exactly as current as the tiles.
+
+Each row shows:
+
+- the item, with its icon
+- the tile it counted toward, as `Toward` for progress or `Completed` for the item that finished it
+- the player credited
+- when the sheet recorded it, in your own time zone
+- the tile's progress at that point, such as `1/2`
+
+An item the organizer has unclaimed disappears, and the remaining rows are renumbered to match the
+tile. The list never includes claim ids, loot sources, rejected claims, or anything from the
+`Audit` or `Config` tabs.
+
+The backend picks the team from the `Teams` tab, and a client cannot ask for another one. That is
+not a privacy boundary: the event token is shared, and a player name is not proof of identity, so
+treat this list as visible to everyone who has the token.
+
+If the tab says recent activity is unavailable, the event's backend is older than this feature and
+the organizer needs to [deploy the current `Code.gs`](backend/README.md#setup). Everything else
+keeps working.
+
+### Standings
+
+The **Standings** tab ranks every team on the `Teams` tab by points, with completed and remaining
+tiles, and marks yours. It also comes with the board refresh.
+
+- A tile's points count only once your team has contributed enough items to complete it. Partial
+  progress is worth nothing.
+- Teams with equal points share a rank, whatever their tile counts, and the next rank is skipped:
+  1, 2, 2, 4. Tied teams are listed by name.
+- The totals come from the same `Items` and `Claims` data that decides claims, and match the
+  sheet's `Leaderboard` tab, which stays available for spectators.
+
+Everyone with the event token can see every team's name and totals. No player names, tiles, or items
+of other teams are included. If the tab says standings are unavailable, the backend needs updating,
+as for recent activity.
+
 ### Testing the Dink handoff
 
 The plugin can load the board and claim tiles perfectly while Dink delivery is still broken —
@@ -306,7 +347,9 @@ The event token is a shared participant credential. Every player needs it; the `
 alone does not authorize board access or claims. It stops drive-by posts but not a determined
 participant. The mitigations are visibility and reversibility:
 
-- Board lookup sends the player's RSN and event token to the organizer's Apps Script.
+- Board lookup sends the player's RSN and event token to the organizer's Apps Script. It returns
+  the team's board, its [recent activity](#recent-activity), and every team's
+  [standing](#standings).
 - Contributions additionally send item id/name, loot source, a random claim id, the time of the
   drop, and the event id the backend gave the board. Both requests carry the message version.
 - Until the backend answers, a claim is saved in the RuneLite profile: RSN, item, loot source, drop

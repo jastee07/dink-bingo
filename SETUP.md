@@ -113,7 +113,8 @@ Keep `admin_token` and the editable Sheet URL to yourself.
 - `Claims` is the live board state. One row = one accepted distinct item contribution. A 3-of-5
   tile can therefore have up to three active rows for one team; quantities never create extra
   progress.
-- `Leaderboard` is the organizer/spectator view. The same tile can show claimed for one team
+- `Leaderboard` is the organizer/spectator view; players see the same totals in the sidebar's
+  **Standings** tab. The same tile can show claimed for one team
   and partial or open for another; its summary and progress matrix update automatically from
   `Claims`.
 - `Audit` logs claim and unclaim attempts including rejects, using an allowlist that excludes
@@ -197,6 +198,9 @@ the final leaderboard.
    These controls change the rows on screen and nothing else: a tile filtered out of the list
    is still claimed normally when it drops. They stay put across refreshes, and reset when the
    organizer moves you to a different backend or token, or starts a new event.
+9. The **Activity** tab shows your team's 15 newest contributions: what dropped, which tile it
+   counted toward, and who got it when. Use it to confirm that a teammate's drop registered.
+   The **Standings** tab ranks every team by points and marks yours.
 
 Nothing else is needed. You don't pick your team, you don't enter item ids, and you don't have
 to remember to do anything when a drop lands.
@@ -373,6 +377,7 @@ for it, which is faster than matching a symptom below. The table stays as the re
 | Sidebar says "awaiting sync", or chat says "is not claimed yet" | The drop is saved and will be retried. Open the line in the sidebar to see why it is waiting. See [When the backend is down](#when-the-backend-is-down). |
 | Sidebar says "saved for another event" | A saved claim belongs to a different event or character, so it is not sent here. Go back to that event's **Backend URL** and **Event Token**, log in on that character, or press **Discard**. |
 | Chat says "too many claims are waiting" | 25 claims are already saved, so this one was not. Tell the organizer. Discard old claims that no longer matter. |
+| **Activity** or **Standings** tab says it is unavailable | The backend was deployed before these views existed. The organizer needs to paste the current `Code.gs` and deploy a new version. The board and claims are unaffected. |
 | Panel says "Backend error: Claims row N ..." | A `Claims` row credits a tile or item that `Items` no longer lists, usually a manual edit or a mid-event rename. The `Leaderboard` tab's **Claims integrity** cell shows the same thing. Restore the tile/option in `Items`, or remove the row with admin unclaim. Board loads and claims both fail until it is fixed. |
 
 ### Screenshot verification overlay

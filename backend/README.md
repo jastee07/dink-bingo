@@ -193,7 +193,7 @@ run `setupSheet` to add it, and they arrive on the next try.
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `?action=ping` | Liveness check, no auth |
-| `POST` | body `{action:"board", token, rsn, apiVersion?}` | The event id, name, verification code, and version, the caller's team, remaining count, and every tile with its claim state |
+| `POST` | body `{action:"board", token, rsn, apiVersion?}` | The event id, name, verification code, and version, the caller's team, remaining count, every tile with its claim state, and the [team views](#team-views) |
 | `POST` | body `{token, rsn, itemId, itemName, source, claimId, eventId?, droppedAt?, apiVersion?}` | Attempt a claim. `droppedAt` is in epoch milliseconds |
 | `POST` | body `{action:"unclaim", admin_token, team, tile_id, item_id?}` | Admin undo for one contributed item, or the whole tile when `item_id` is omitted |
 
@@ -207,6 +207,42 @@ before any new `Claims` row is written, so a stale client cannot count an out-of
 one exception is a [late claim](#late-claims).
 Retries of a claim already committed inside the window may still return that original result
 after the end; they never create another claim.
+
+### Team views
+
+The board response also carries what the sidebar's other tabs show. Both the fields and their
+text are bounded, nothing extra is read from the sheet, and older clients ignore them. A client
+that does not receive a field says that view is unavailable.
+
+`activity` is the 15 newest `Claims` rows of the caller's team, newest first. Each entry has
+`itemId`, `itemName`, `tileName`, `claimedBy`, `claimedAt`, `progress`, `required`, and
+`completed`.
+
+- The team comes from `Teams`. A `team` in the request is ignored, and a name that is not listed
+  gets an empty list.
+- Order is `Claims` row order, the same order that decides which item completes a tile. If you add
+  a missed drop by hand at the bottom, it is listed as the newest whatever time you give it.
+- `progress` is counted from the rows that remain, so it stays right after an `unclaim` even though
+  the stored `progress_after` does not change.
+- After a rename, `tileName` is the current name from `Items` and `itemName` is the one recorded
+  with the claim, as on the board itself.
+
+`standings` is `{teamCount, teams}`. Each team has `rank`, `team`, `points`, `completed`,
+`remaining`, and `yours`, which marks the caller's team. A caller who is not on `Teams` gets
+`null`.
+
+- Totals are counted from the validated `Items` and `Claims` rows, not read from the `Leaderboard`
+  cells, and match them. If a `Claims` row is invalid, the whole request fails as it does for the
+  board, so teams are never ranked on bad data.
+- Teams are ordered by points. Equal points share a rank and the next rank is skipped. Tied teams
+  are listed by name, in character-code order.
+- The first 50 teams are returned, plus the caller's own if it is lower. `teamCount` is the number
+  of teams in the event.
+- Team names are exact, as everywhere in the backend. The `Leaderboard` formulas ignore
+  capitalization, so two names that differ only by case can disagree between the two.
+  `validateEvent` warns about them.
+
+To change the limits, edit `ACTIVITY_LIMIT` and `STANDINGS_LIMIT` in `Code.gs` and redeploy.
 
 ### Concurrency and retries
 

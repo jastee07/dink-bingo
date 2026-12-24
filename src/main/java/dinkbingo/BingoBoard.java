@@ -40,6 +40,14 @@ public final class BingoBoard {
     /** Accepted item ids not yet credited for their logical tile. */
     private final Set<Integer> openItemIds;
 
+    /** The team's newest contributions, newest first, or null if the backend does not send them. */
+    @Nullable
+    private final List<TeamActivity> activity;
+
+    /** Every team's score, or null if the backend does not send it. */
+    @Nullable
+    private final TeamStandings standings;
+
     public BingoBoard(@Nullable String team, List<BingoTile> tiles, boolean eventOpen) {
         this(team, tiles, eventOpen, EventInfo.UNIDENTIFIED);
     }
@@ -47,8 +55,32 @@ public final class BingoBoard {
     public BingoBoard(
         @Nullable String team, List<BingoTile> tiles, boolean eventOpen, EventInfo event
     ) {
+        this(team, tiles, eventOpen, event, null, null);
+    }
+
+    public BingoBoard(
+        @Nullable String team,
+        List<BingoTile> tiles,
+        boolean eventOpen,
+        @Nullable List<TeamActivity> activity,
+        @Nullable TeamStandings standings
+    ) {
+        this(team, tiles, eventOpen, EventInfo.UNIDENTIFIED, activity, standings);
+    }
+
+    public BingoBoard(
+        @Nullable String team,
+        List<BingoTile> tiles,
+        boolean eventOpen,
+        EventInfo event,
+        @Nullable List<TeamActivity> activity,
+        @Nullable TeamStandings standings
+    ) {
         this.event = event;
         this.team = team;
+        this.standings = standings;
+        this.activity = activity == null
+            ? null : Collections.unmodifiableList(new ArrayList<>(activity));
         this.tiles = Collections.unmodifiableList(new ArrayList<>(tiles));
         this.eventOpen = eventOpen;
 

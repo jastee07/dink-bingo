@@ -3,9 +3,12 @@ package dinkbingo;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import dinkbingo.BingoResponses.BoardItem;
+import dinkbingo.BingoResponses.BoardActivity;
 import dinkbingo.BingoResponses.BoardClaimedItem;
 import dinkbingo.BingoResponses.BoardRequest;
 import dinkbingo.BingoResponses.BoardResponse;
+import dinkbingo.BingoResponses.BoardStanding;
+import dinkbingo.BingoResponses.BoardStandings;
 import dinkbingo.BingoResponses.BoardTile;
 import dinkbingo.BingoResponses.ClaimRequest;
 import dinkbingo.BingoResponses.ClaimResponse;
@@ -148,8 +151,38 @@ public class BingoClient {
             }
             return BoardResult.of(new BingoBoard(res.getTeam(), tiles, res.isEventOpen(),
                 EventInfo.of(res.getEventId(), res.getEventName(), res.getApiVersion(),
-                    res.getVerificationCode())));
+                    res.getVerificationCode()),
+                activityOf(res), standingsOf(res)));
         });
+    }
+
+    /** Null, rather than empty, when the backend is too old to send any. */
+    private static List<TeamActivity> activityOf(BoardResponse res) {
+        if (res.getActivity() == null) {
+            return null;
+        }
+        List<TeamActivity> activity = new ArrayList<>(res.getActivity().size());
+        for (BoardActivity entry : res.getActivity()) {
+            activity.add(new TeamActivity(
+                entry.getItemId(), entry.getItemName(), entry.getTileName(),
+                entry.getClaimedBy(), entry.getClaimedAt(),
+                entry.getProgress(), entry.getRequired(), entry.isCompleted()));
+        }
+        return activity;
+    }
+
+    /** Null when the backend is too old to send any. */
+    private static TeamStandings standingsOf(BoardResponse res) {
+        BoardStandings standings = res.getStandings();
+        if (standings == null || standings.getTeams() == null) {
+            return null;
+        }
+        List<TeamStandings.Row> rows = new ArrayList<>(standings.getTeams().size());
+        for (BoardStanding row : standings.getTeams()) {
+            rows.add(new TeamStandings.Row(row.getRank(), row.getTeam(), row.getPoints(),
+                row.getCompleted(), row.getRemaining(), row.isYours()));
+        }
+        return new TeamStandings(standings.getTeamCount(), rows);
     }
 
     public CompletableFuture<ClaimResponse> submitClaim(ClaimRequest claim) {

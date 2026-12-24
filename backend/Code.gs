@@ -61,6 +61,12 @@ var CLAIM_CAP_WINDOW_MS = 10 * 60 * 1000;
 // one per retry of a queued claim, at growing intervals.
 var CLAIM_FREE_ATTEMPTS = 8;
 
+// Every board refresh carries the team's newest contributions and the standings, so both lists
+// and each piece of display text in them are capped. The full history stays in Claims.
+var ACTIVITY_LIMIT = 15;
+var STANDINGS_LIMIT = 50;
+var DISPLAY_TEXT_LIMIT = 100;
+
 // The client sends a UUID. Requiring a hyphen also keeps out names every object already has,
 // such as "constructor", which would look like a claim that was already recorded.
 var CLAIM_ID_PATTERN = /^(?=.*-)[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
@@ -143,7 +149,8 @@ function handleBoard(params) {
   if (!clientSupported(params)) return json(clientOutdated());
 
   var rsn = normalizeRsn(params.rsn);
-  var member = rosterMember(requireRoster(readRoster()), rsn);
+  var roster = requireRoster(readRoster());
+  var member = rosterMember(roster, rsn);
   var team = member ? member.team : null;
   var catalog = readTiles();
   var claims = readClaims(catalog);
@@ -183,8 +190,105 @@ function handleBoard(params) {
     remaining: team ? remaining : catalog.tiles.length,
     total: catalog.tiles.length,
     eventOpen: eventOpen(cfg),
-    tiles: out
+    tiles: out,
+    activity: team ? recentActivity(claims, catalog, team) : [],
+    standings: team ? teamStandings(roster, claims, catalog, team) : null
   });
+}
+
+/**
+ * One team's newest contributions, newest first.
+ *
+ * `team` must be the team resolved from Teams, never a value from the request.
+ *
+ * Order is Claims row order, because that is what decides which contribution completes a tile:
+ * claims append under the lock, so it is also the order the backend accepted them. Progress is
+ * counted from the rows that remain rather than read from progress_after, which still holds the
+ * original count after an unclaim and would disagree with the tile it describes.
+ *
+ * Fields are listed one by one so a claim id or source cannot be returned by accident.
+ */
+function recentActivity(claims, catalog, team) {
+  var out = [];
+  for (var i = claims.rows.length - 1; i >= 0 && out.length < ACTIVITY_LIMIT; i--) {
+    var contribution = claims.rows[i];
+    if (contribution.team !== team) continue;
+    var tile = catalog.byTileId[tileMapKey(contribution.tileId)];
+    var progress = getClaimState(claims, team, contribution.tileId)
+      .contributions.indexOf(contribution) + 1;
+    out.push({
+      itemId: contribution.itemId,
+      // The same names the board shows: the item as recorded, the tile as Items has it now.
+      itemName: displayText(contribution.itemName ||
+        findOption(tile, contribution.itemId).name),
+      tileName: displayText(tile.name),
+      claimedBy: displayText(contribution.rsn),
+      claimedAt: contribution.claimedAt,
+      progress: progress,
+      required: tile.required,
+      completed: progress === tile.required
+    });
+  }
+  return out;
+}
+
+/**
+ * Every team on the Teams tab, ranked by points.
+ *
+ * Counted from the validated claims that decide claim results, not from the Leaderboard cells,
+ * which may not have recalculated. A tile's points count once it reaches its threshold.
+ *
+ * Teams with equal points share a rank and the next rank is skipped (1, 2, 2, 4). They are
+ * listed by name, compared by character code so the order does not depend on a locale.
+ *
+ * One pass over the recorded tiles, so the work grows with Claims rather than teams x tiles.
+ */
+function teamStandings(roster, claims, catalog, ownTeam) {
+  var byTeam = {};
+  var rows = [];
+  Object.keys(roster.byRsn).forEach(function(rsn) {
+    var name = roster.byRsn[rsn].team;
+    if (byTeam['$' + name]) return;
+    byTeam['$' + name] = { name: name, points: 0, completed: 0 };
+    rows.push(byTeam['$' + name]);
+  });
+
+  Object.keys(claims.byTile).forEach(function(key) {
+    var state = claims.byTile[key];
+    var row = byTeam['$' + state.contributions[0].team];
+    var tile = catalog.byTileId[tileMapKey(state.contributions[0].tileId)];
+    // A claim for a team nobody is on belongs to no row, as on the Leaderboard.
+    if (!row || !tileComplete(tile, state)) return;
+    row.points += tile.points;
+    row.completed++;
+  });
+
+  rows.sort(function(a, b) {
+    if (a.points !== b.points) return b.points - a.points;
+    return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+  });
+
+  var out = [];
+  var rank = 0;
+  for (var i = 0; i < rows.length; i++) {
+    if (i === 0 || rows[i].points !== rows[i - 1].points) rank = i + 1;
+    var own = rows[i].name === ownTeam;
+    // The caller's own team is always returned, however far down it is.
+    if (i >= STANDINGS_LIMIT && !own) continue;
+    out.push({
+      rank: rank,
+      team: displayText(rows[i].name),
+      points: rows[i].points,
+      completed: rows[i].completed,
+      remaining: catalog.tiles.length - rows[i].completed,
+      yours: own
+    });
+  }
+  return { teamCount: rows.length, teams: out };
+}
+
+function displayText(text) {
+  return String(text).slice(0, DISPLAY_TEXT_LIMIT);
 }
 
 // ---------------------------------------------------------------------------

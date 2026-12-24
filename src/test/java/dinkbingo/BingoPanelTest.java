@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -1215,6 +1216,215 @@ class BingoPanelTest {
         assertTrue(requested[0], "row removal should have triggered the superseding error");
         assertEquals("", panel.freshnessText());
         assertEquals("Couldn't load board", headerText(panel));
+    }
+
+    // ------------------------------------------------------------------
+    // activity and leaderboard views
+    // ------------------------------------------------------------------
+
+    private static final Instant NOON = Instant.parse("2026-01-20T12:00:00Z");
+
+    private static BingoBoard boardWithActivity(TeamActivity... activity) {
+        return new BingoBoard("Team One", tiles(), true, Arrays.asList(activity), null);
+    }
+
+    @Test
+    void recentActivityTellsProgressFromCompletion() throws Exception {
+        BingoPanel panel = panel();
+        panel.setClock(Clock.fixed(NOON, ZoneOffset.UTC));
+        render(panel, boardWithActivity(
+            new TeamActivity(2, "Blue dye", "Any two dyes", "Jake", NOON.toString(), 2, 2, true),
+            new TeamActivity(1, "Green dye", "Any two dyes", "Sam",
+                NOON.minusSeconds(3 * 86400).toString(), 1, 2, false),
+            new TeamActivity(3, "Red dye", "Any two dyes", null, "not a time", 1, 2, false)),
+            BoardView.NAMED_TILES, false);
+
+        show(panel, PanelSection.ACTIVITY);
+
+        List<List<String>> rows = rowTexts(panel);
+        assertEquals(3, rows.size());
+        assertTrue(rows.get(0).containsAll(
+            Arrays.asList("Blue dye", "Completed Any two dyes", "2/2")), rows.toString());
+        assertTrue(rows.get(1).containsAll(
+            Arrays.asList("Green dye", "Toward Any two dyes", "1/2")), rows.toString());
+        String today = rows.get(0).stream().filter(t -> t.startsWith("Jake, ")).findFirst().get();
+        String earlier = rows.get(1).stream().filter(t -> t.startsWith("Sam, ")).findFirst().get();
+        assertTrue(earlier.contains("17") && !today.contains("20 "), today + " / " + earlier);
+        assertTrue(rows.get(2).contains("Unknown player, time not recorded"), rows.toString());
+        assertFalse(filterBarVisible(panel), "the filters only apply to tiles");
+
+        show(panel, PanelSection.TILES);
+        assertEquals(Collections.singletonList("Abyssal whip"), rowNames(panel));
+        assertTrue(filterBarVisible(panel));
+    }
+
+    @Test
+    void emptyAndUnavailableActivityAreDifferentMessages() throws Exception {
+        BingoPanel panel = panel();
+        show(panel, PanelSection.ACTIVITY);
+
+        render(panel, boardWithActivity(), BoardView.NAMED_TILES, false);
+        assertTrue(panel.emptyStateText().contains("no recorded contributions"),
+            panel.emptyStateText());
+
+        render(panel, new BingoBoard("Team One", tiles(), true), BoardView.NAMED_TILES, false);
+        assertTrue(panel.emptyStateText().contains("unavailable"), panel.emptyStateText());
+        assertTrue(panel.emptyStateText().contains("older version"), panel.emptyStateText());
+    }
+
+    @Test
+    void activityTextCannotBecomeSwingMarkup() throws Exception {
+        String beacon = "<html><img src='http://tracker.invalid/x.png'>";
+        BingoPanel panel = panel();
+        render(panel, boardWithActivity(
+            new TeamActivity(1, beacon, beacon, beacon, beacon, 1, 1, true)),
+            BoardView.NAMED_TILES, false);
+
+        show(panel, PanelSection.ACTIVITY);
+
+        assertAllTextIsSafe(panel);
+    }
+
+    @Test
+    void standingsMarkThePlayersTeamAndSayWhenItIsTied() throws Exception {
+        BingoPanel panel = panel();
+        render(panel, boardWithStandings(5,
+            new TeamStandings.Row(1, "Zed", 5, 2, 3, false),
+            new TeamStandings.Row(2, "Alpha", 1, 1, 4, false),
+            new TeamStandings.Row(2, "Bravo", 1, 1, 4, true)), BoardView.NAMED_TILES, false);
+
+        show(panel, PanelSection.STANDINGS);
+
+        List<List<String>> rows = rowTexts(panel);
+        assertEquals(5, rows.size(), rows.toString());
+        assertTrue(rows.get(0).get(0).contains("Your team is tied for #2 of 5."), rows.toString());
+        assertTrue(rows.get(1).containsAll(
+            Arrays.asList("#1", "Zed", "5 pts", "2 done, 3 left")), rows.toString());
+        assertTrue(rows.get(3).containsAll(
+            Arrays.asList("#2", "Bravo", "1 pt", "Your team: 1 done, 4 left")), rows.toString());
+        assertTrue(rows.get(4).get(0).contains("2 more teams are not listed."), rows.toString());
+        assertFalse(filterBarVisible(panel));
+    }
+
+    @Test
+    void standingsAnOlderBackendDoesNotSendAreUnavailable() throws Exception {
+        BingoPanel panel = panel();
+        show(panel, PanelSection.STANDINGS);
+        render(panel, boardWithActivity(), BoardView.NAMED_TILES, false);
+        assertTrue(panel.emptyStateText().contains("unavailable"), panel.emptyStateText());
+        assertTrue(panel.emptyStateText().contains("older version"), panel.emptyStateText());
+    }
+
+    @Test
+    void teamNamesInTheStandingsCannotBecomeSwingMarkup() throws Exception {
+        BingoPanel panel = panel();
+        render(panel, boardWithStandings(1, new TeamStandings.Row(
+            1, "<html><img src='http://tracker.invalid/x.png'>", 1, 1, 0, true)),
+            BoardView.NAMED_TILES, false);
+
+        show(panel, PanelSection.STANDINGS);
+
+        assertAllTextIsSafe(panel);
+    }
+
+    private static BingoBoard boardWithStandings(int teamCount, TeamStandings.Row... rows) {
+        return new BingoBoard("Bravo", tiles(), true, null,
+            new TeamStandings(teamCount, Arrays.asList(rows)));
+    }
+
+    /** A board that arrives just as the player clicks a tab must still be drawn. */
+    @Test
+    void switchingViewsDoesNotDiscardABoardWaitingToBeDrawn() throws Exception {
+        BingoPanel panel = panel();
+        render(panel, boardWithActivity(), BoardView.NAMED_TILES, false);
+
+        int before = panel.renderCount();
+        onEdt(() -> {
+            panel.render(new BingoBoard("Newer Team", tiles(), true), true,
+                BoardView.NAMED_TILES, false);
+            panel.showSection(PanelSection.ACTIVITY);
+        });
+        awaitRender(panel, before);
+        assertEquals("Newer Team", headerText(panel));
+
+        onEdt(() -> {
+            panel.render(new BingoBoard("Newest Team", tiles(), true), true,
+                BoardView.NAMED_TILES, false);
+            panel.setSearch("whip");
+        });
+        flush();
+        assertEquals("Newest Team", headerText(panel));
+    }
+
+    @Test
+    void theTabsAreHiddenWhenThereIsNoBoardToShow() throws Exception {
+        BingoPanel panel = panel();
+        show(panel, PanelSection.ACTIVITY);
+        assertFalse(tabsVisible(panel));
+
+        render(panel, boardWithActivity(), BoardView.NAMED_TILES, false);
+        assertTrue(tabsVisible(panel));
+
+        onEdt(() -> panel.setSystemCheckVisible(true));
+        assertFalse(tabsVisible(panel));
+        onEdt(() -> panel.setSystemCheckVisible(false));
+        assertTrue(tabsVisible(panel));
+
+        panel.renderLoadError();
+        flush();
+        assertFalse(tabsVisible(panel));
+        show(panel, PanelSection.TILES);
+        assertEquals("Couldn't load board", headerText(panel), "a tab must not redraw old rows");
+    }
+
+    private static void show(BingoPanel panel, PanelSection section) throws Exception {
+        onEdt(() -> panel.showSection(section));
+    }
+
+    private static boolean tabsVisible(BingoPanel panel) throws Exception {
+        boolean[] visible = new boolean[1];
+        onEdt(() -> {
+            JPanel header = (JPanel) ((BorderLayout) panel.getLayout())
+                .getLayoutComponent(BorderLayout.NORTH);
+            visible[0] = ((BorderLayout) header.getLayout())
+                .getLayoutComponent(BorderLayout.NORTH).isVisible();
+        });
+        return visible[0];
+    }
+
+    /** Every label on every row, however deeply the row nests them. */
+    private static List<List<String>> rowTexts(BingoPanel panel) throws Exception {
+        List<List<String>> rows = new ArrayList<>();
+        onEdt(() -> {
+            for (Component row : itemList(panel).getComponents()) {
+                List<String> texts = new ArrayList<>();
+                collectText(row, texts, false);
+                rows.add(texts);
+            }
+        });
+        return rows;
+    }
+
+    private static void collectText(Component component, List<String> texts, boolean tooltips) {
+        if (component instanceof javax.swing.JLabel) {
+            texts.add(((javax.swing.JLabel) component).getText());
+        }
+        if (tooltips && component instanceof javax.swing.JComponent) {
+            texts.add(((javax.swing.JComponent) component).getToolTipText());
+        }
+        if (component instanceof java.awt.Container) {
+            for (Component child : ((java.awt.Container) component).getComponents()) {
+                collectText(child, texts, tooltips);
+            }
+        }
+    }
+
+    private static void assertAllTextIsSafe(BingoPanel panel) throws Exception {
+        List<String> texts = new ArrayList<>();
+        onEdt(() -> collectText(itemList(panel), texts, true));
+        assertTrue(texts.stream().anyMatch(t -> t != null && t.contains("tracker.invalid")),
+            "the hostile text should be on screen, as text");
+        texts.forEach(BingoPanelTest::assertNoRawMarkup);
     }
 
     private static JPanel checkList(BingoPanel panel) {

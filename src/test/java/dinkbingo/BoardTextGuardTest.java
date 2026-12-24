@@ -66,6 +66,17 @@ class BoardTextGuardTest {
         assertFalse(report.contains("Not claiming drops"), report);
     }
 
+    @Test
+    void rawActivityNamesAreRejected() {
+        String source = "class P { void row(TeamActivity entry) {\n"
+            + "smallLabel(entry.getItemName(), C);\n"
+            + "String tile = PREFIX + entry.getTileName();\n"
+            + "row.setToolTipText(tile);\n"
+            + "smallLabel(boardText(entry.getItemName()), C); } }";
+        List<String> violations = BoardTextGuard.violations(source, "P.java");
+        assertTrue(violations.size() == 2, violations.toString());
+    }
+
     private static List<String> violationsIn(Path path) {
         try {
             return BoardTextGuard.violations(

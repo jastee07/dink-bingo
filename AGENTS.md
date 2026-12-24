@@ -43,6 +43,8 @@ with a reversible test tile separately when the change affects the Dink handoff.
   report. `SystemStatus` is an immutable snapshot of what the plugin already knows and
   `SystemCheck` turns it into rows; both are pure and free of Swing. Read-only by
   construction: `SystemStatus` carries no URL or token, so no row can put either on screen.
+- `PanelSection.java`, `TeamActivity.java`, `TeamStandings.java`: the sidebar's tabs and the data behind them. Every tab
+  is drawn by the same render from the same board snapshot; none of them fetches anything.
 - `EventInfo.java`: which event a board belongs to and the protocol version. `API_VERSION` here and
   in `Code.gs` name the same messages; change them together.
 - `BoardFilter.java`, `BoardProgressFilter.java`, `BoardSort.java`: how the sidebar narrows and
@@ -167,6 +169,8 @@ authorization and a reversible test tile/team.
   reported drop time inside the window. The time comes from the player's computer, so the row must
   stay marked in `late_drop_at`. While the event is open the reported time is not used.
 - Keep Apps Script mutations under `LockService.getScriptLock()`.
+- Everything in the board response is readable by anyone with the event token. List returned fields
+  one by one, bound every list, and never return a claim id, source, or `Audit` or `Config` value.
 - Never store event tokens, admin tokens, webhook URLs, or account hashes in Claims, Attempts,
   or Audit.
 - Never call `UrlFetchApp` from the backend. Announcements belong to the client, which is the
