@@ -36,7 +36,8 @@ isn't detected, and a troubleshooting table. The summary below is the short vers
 ### 1. The board
 
 Follow [`backend/README.md`](backend/README.md): create a Sheet, paste
-[`backend/Code.gs`](backend/Code.gs), run `setupSheet`, fill in the `Items` and `Teams` tabs,
+[`backend/Code.gs`](backend/Code.gs), run `setupSheet`, fill in the `Items` and `Teams` tabs
+(or [import the board](backend/README.md#importing-a-board) from CSV or JSON),
 run `validateEvent` to check them, and deploy as a web app. Keep the `/exec` URL and the
 `token`. The generated `Leaderboard` tab shows each team's completed count, earned points, remaining tiles, remaining points, and a
 tile-by-team progress matrix; it is a derived view and never decides whether a contribution

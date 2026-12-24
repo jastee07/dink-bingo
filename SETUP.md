@@ -35,6 +35,10 @@ config. Total player-side effort is about a minute.
    organizer fixes it. `required_count` must be a whole number from 1 through the number of
    distinct options. Quantities do not count: one drop of two blue dyes is still one distinct
    option.
+
+   To load the board from a CSV or JSON file, reload the spreadsheet and choose **Bingo → Import
+   board…**. It shows what will change and keeps a backup before replacing anything. See
+   [Importing a board](backend/README.md#importing-a-board).
 5. **`Teams` tab** — one row per player: `rsn`, `team`. This is the only place team membership
    lives. RSNs are matched case-insensitively with `_` treated as a space and runs of
    separators collapsed, so `Zezima`, `zez ima`, and `Zez__Ima` are all the same player.
