@@ -184,6 +184,11 @@ Reusing one claim id for a different RSN or item id returns `claim_id_conflict` 
 replaying somebody else's outcome. A replayed rejection writes no `Claims` row, adds no
 `Audit` row, and is never announced.
 
+A claim id is 1 to 64 letters, digits, and hyphens. It starts with a letter or digit and
+contains at least one hyphen, as every UUID does. Anything else returns `bad_claim_id` and
+records no claim. Sheets rewrites some text when it stores it, for example by dropping a leading
+apostrophe, and an id that reads back differently could not be matched to its own retry.
+
 A new drop of the same item gets a new claim id, so it is evaluated against current state as
 normal. The ledger only ever pins a retry of the *same* operation.
 
@@ -347,8 +352,9 @@ The mitigations are visibility and reversibility:
 - `Claims` records each distinct contribution's logical tile, actual item, normalized RSN,
   source, claim id, progress-after value, completion flag, and timestamp; it does not receive
   a RuneLite account hash.
-- Request strings are stored as text. A `source`, `claimId`, `itemName`, or `rsn` that starts
-  with `=`, `+`, `-`, or `@` cannot run as a formula in this spreadsheet.
+- Request strings are stored as text. A `source`, `itemName`, or `rsn` that starts with `=`,
+  `+`, `-`, or `@` cannot run as a formula in this spreadsheet. A `claimId` is always stored as
+  text, and one that is not letters, digits, and hyphens is refused.
 - `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
 - The backend makes no outbound requests.
   [Webhook storage](../SECURITY.md#credential-boundaries).
@@ -372,10 +378,35 @@ Check **Executions** in the Apps Script editor if players report `bad_token`; a 
 usually means the distributed event token no longer matches `Config`.
 
 Authenticated rejections — `bad_request`, `event_closed`, `not_on_team`, `not_on_board`, and
-`duplicate` — are still fully audited, because they come from someone who already holds the
+`duplicate` — are still audited, up to the claim cap below, because they come from someone who already holds the
 event token and are the rejections an organizer actually needs to investigate.
 
-This is not rate limiting. Apps Script offers no way to throttle a public web app, so the
-remaining exposure is request volume against Google's own quotas for the deployment. Rotating
-`token` does not help, since these requests never present a valid one. If a URL is being
-abused, create a new deployment (which issues a new `/exec` URL) and redistribute it.
+Counting these attempts does not limit them. Apps Script offers no way to throttle a public
+web app, so the remaining exposure is request volume against Google's own quotas for the
+deployment. Rotating `token` does not help, since these requests never present a valid one.
+If a URL is being abused, create a new deployment (which issues a new `/exec` URL) and
+redistribute it.
+
+### Claim cap
+
+Someone who does hold the event token can append rows, so claims are capped at **30 new claims
+per player every 10 minutes**. The windows are fixed, not rolling. A claim over the cap returns
+`{"status":"error","error":"rate_limited","retryable":false}`, takes no script lock, and writes
+nothing to the sheet, including `Audit`. The first refusal in each window writes one generic line
+to the Apps Script execution log.
+
+- Names that are not on the `Teams` tab share one allowance, so inventing names does not get
+  around the cap.
+- Retries of a claim that was let through are not counted again, up to 8 attempts, so a retry
+  after a lost response still replays the original outcome.
+- Malformed claims count, because each one is audited.
+- The counters live in the script cache and are approximate: simultaneous requests can slightly
+  exceed the cap. If the cache is unavailable, claims go through.
+
+The cap limits damage; it does not prove who is calling. Anyone with the event token can send
+claims under another player's name and use up that player's allowance. If that happens, rotate
+`token` and redistribute it. A drop refused by the cap is not recorded, so add it by hand once you
+have checked the screenshot.
+
+To change the limit, edit `CLAIM_CAP` and `CLAIM_CAP_WINDOW_MS` at the top of `Code.gs` and
+redeploy.
