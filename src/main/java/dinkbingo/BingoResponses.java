@@ -28,11 +28,22 @@ public class BingoResponses {
         String action;
         String token;
         String rsn;
+        int apiVersion = EventInfo.API_VERSION;
     }
 
     @Data
     public static class BoardResponse {
         String status;
+        /** Zero from a backend that predates the number. */
+        int apiVersion;
+        int minClientApiVersion;
+        @Nullable
+        String eventId;
+        @Nullable
+        String eventName;
+        /** "" when the organizer set none; null from a backend that has no such setting. */
+        @Nullable
+        String verificationCode;
         @Nullable
         String team;
         int remaining;
@@ -88,12 +99,26 @@ public class BingoResponses {
         String itemName;
         String source;
         String claimId;
+        int apiVersion = EventInfo.API_VERSION;
+        /** The event the drop was matched against; null when the backend does not name one. */
+        @Nullable
+        String eventId;
+        /**
+         * When the drop was detected, in epoch milliseconds by this computer's clock. The backend
+         * uses it only for a claim that arrives after the event ended.
+         */
+        long droppedAt;
     }
 
     @Data
     public static class ClaimResponse {
         String status;
         boolean replay;
+        /** Accepted after the event ended, for a drop from before it. */
+        boolean late;
+        /** The drop time sent with the claim, written in the spreadsheet's time zone. */
+        @Nullable
+        String dropTime;
         @Nullable
         String team;
         @Nullable

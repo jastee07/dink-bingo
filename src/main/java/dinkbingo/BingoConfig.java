@@ -164,9 +164,9 @@ public interface BingoConfig extends Config {
 
     @ConfigItem(
         keyName = "verificationCode",
-        name = "Bingo Verification Code",
-        description = "The organizer-provided code shown in the verification overlay.<br/>" +
-            "Update this at the start of each bingo",
+        name = "Verification Code (old backends)",
+        description = "Only used when the event's backend is too old to supply the code.<br/>" +
+            "Otherwise the overlay shows the organizer's code and this is ignored",
         position = 23,
         section = announceSection
     )
