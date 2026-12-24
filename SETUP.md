@@ -147,7 +147,11 @@ connection was down. They count, and the standings can change until then. Each o
 
 **Check every late claim before announcing a winner.** The drop time comes from the player's own
 computer and cannot be verified, and the screenshot was taken when the claim arrived. Ask the player
-for their own screenshot of the drop. To remove a claim, use the unclaim commands above.
+for the picture their client saved at the drop. To remove a claim, use the unclaim commands above.
+
+A drop that arrives too late to count is still written down. Look in `Audit` for notes starting with
+`NOT COUNTED`: each gives the player, item, reported drop time, and reason. No points or progress are
+given for it, so add a `Claims` row by hand if you decide it should count.
 
 Set `late_claim_hours` in `Config` to change the period, or to `0` to accept nothing after the end. See
 [Late claims](backend/README.md#late-claims).
@@ -267,9 +271,10 @@ claimed when the backend answers, even if you restart RuneLite. Log in on the sa
 be sent. A drop from before the event ended still counts if it arrives within the late claim period,
 24 hours unless the organizer changed it.
 
-Take your own screenshot of the drop when chat says it is not claimed yet. The one Dink posts later is
-taken when the claim goes through and may not show the drop. The post says so, and gives the original
-drop time.
+The screenshot Dink posts later is taken when the claim goes through and may not show the drop. The
+post says so, and gives the original drop time. The plugin also saves a picture from the moment of the
+drop in your RuneLite screenshots folder, under `Bingo drops`. Keep it: the organizer may ask for it.
+It is not saved if **Send Screenshot** is off.
 
 ---
 

@@ -277,7 +277,7 @@ function handleClaim(body) {
       if (prior) {
         var replayTile = catalog.byTileId[tileMapKey(prior.tileId)];
         var replayState = getClaimState(claims, prior.team, prior.tileId);
-        return json(claimResult(
+        return json(withDropTime(claimResult(
           prior.completedTile ? 'claimed' : 'progress',
           true,
           prior.team,
@@ -286,7 +286,7 @@ function handleClaim(body) {
           replayState,
           claims,
           catalog
-        ));
+        ), body));
       }
 
       // Accepted claims take precedence: Claims is the authoritative record and a row there
@@ -316,7 +316,8 @@ function handleClaim(body) {
       var late = lateClaimDecision(cfg, body, received);
       if (!late.droppedAt) {
         return rejectClaim(attempts, body, {
-          status: 'event_closed', rsn: rsn, itemId: itemId, notes: late.reason
+          status: 'event_closed', rsn: rsn, itemId: itemId, itemName: body.itemName,
+          notes: late.reason
         });
       }
       lateDropAt = late.droppedAt;
@@ -406,7 +407,7 @@ function handleClaim(body) {
     SpreadsheetApp.flush();
 
     auditLocked(rsn, itemId, status, body,
-      (lateDropAt ? 'LATE CLAIM, drop reported at ' + contribution.lateDropAt + '; ' : '') +
+      (lateDropAt ? 'LATE CLAIM, drop reported at ' + sheetTime(lateDropAt) + '; ' : '') +
       'team ' + team + ', tile ' + tile.id + ', progress ' + progress + '/' + tile.required);
 
     state = addContribution(claims, contribution);
@@ -416,7 +417,8 @@ function handleClaim(body) {
     // embed at all. Keeping the claim path free of UrlFetchApp also means a slow or
     // rate-limited Discord endpoint can never extend the script lock hold and turn concurrent
     // drops into lock_timeout retries.
-    return json(claimResult(status, false, team, tile, contribution, state, claims, catalog));
+    return json(withDropTime(
+      claimResult(status, false, team, tile, contribution, state, claims, catalog), body));
   } finally {
     lock.releaseLock();
   }
@@ -1309,20 +1311,42 @@ function lateClaimDecision(cfg, body, received) {
   var start = parseEventBoundary(cfg.event_start, 'event_start');
   var end = parseEventBoundary(cfg.event_end, 'event_end');
   if (!end || received.getTime() <= end.getTime()) return { reason: 'before event_start' };
-  if (!body.eventId || typeof body.droppedAt !== 'number' || !isFinite(body.droppedAt)) {
+  var droppedAt = dropTime(body);
+  if (!body.eventId || !droppedAt) {
     return { reason: 'after event_end, with no event id or drop time' };
   }
+  // Nothing is credited below, but the drop did reach the sheet. The Audit row is what an
+  // organizer needs to decide it by hand.
+  var uncounted = 'NOT COUNTED, drop reported at ' + sheetTime(droppedAt) + ': ';
   var hours = lateClaimHours(cfg);
   if (received.getTime() > end.getTime() + hours * 60 * 60 * 1000) {
-    return { reason: 'received more than ' + hours + ' hours after event_end' };
+    return { reason: uncounted + 'received more than ' + hours + ' hours after event_end' };
   }
   // Received after event_end, so this also refuses a time in the future.
   if (body.droppedAt > end.getTime() || (start && body.droppedAt < start.getTime())) {
-    return { reason: 'the reported drop time is outside the event' };
+    return { reason: uncounted + 'the reported drop time is outside the event' };
   }
-  var droppedAt = new Date(body.droppedAt);
-  return isNaN(droppedAt.getTime()) ?
-    { reason: 'the reported drop time is not usable' } : { droppedAt: droppedAt };
+  return { droppedAt: droppedAt };
+}
+
+/** The drop time a claim reports, as a date, or null. An instant, so no time zone is involved. */
+function dropTime(body) {
+  if (typeof body.droppedAt !== 'number' || !isFinite(body.droppedAt)) return null;
+  var date = new Date(body.droppedAt);
+  return isNaN(date.getTime()) ? null : date;
+}
+
+/** A time as the organizer reads the rest of the sheet, with the zone spelled out. */
+function sheetTime(date) {
+  return Utilities.formatDate(date,
+    SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone(), 'yyyy-MM-dd HH:mm z');
+}
+
+/** Tell the client what to write in Discord, in the sheet's time zone instead of the player's. */
+function withDropTime(result, body) {
+  var droppedAt = dropTime(body);
+  if (droppedAt) result.dropTime = sheetTime(droppedAt);
+  return result;
 }
 
 function lateClaimHours(cfg) {

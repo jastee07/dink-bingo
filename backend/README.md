@@ -170,13 +170,19 @@ must hold:
   turns late claims off.
 - The drop time the client reports is not before `event_start` or after `event_end`.
 
-Anything else gets `event_closed`, and the reason is in the `Audit` notes.
+Anything else gets `event_closed` and no progress or points, but the drop is still recorded for
+review: its `Audit` row has the player, the item, and a note such as `NOT COUNTED, drop reported at
+2026-01-10 11:58 EST: received more than 24 hours after event_end`. To count it after all, add a
+`Claims` row by hand.
+
+The client sends the drop time as an absolute instant, so the player's time zone does not matter. The
+sheet and the Discord post show it in the spreadsheet's time zone.
 
 **The drop time comes from the player's computer and proves nothing.** Anyone with the event token can
 send a false one, so a late claim needs a person to look at it. Every accepted one has the reported
 time in the `late_drop_at` column of `Claims`, `LATE CLAIM` in its `Audit` row, and a line in the
 `validateEvent` report. The Discord post is labelled too, but its screenshot was taken when the claim
-arrived. Ask the player for their own, and use `unclaim` for a row that should not count.
+arrived. The plugin saves a picture at the drop on the player's computer; ask for that, and use `unclaim` for a row that should not count.
 
 While the event is open the reported time is ignored, so a wrong clock cannot cost anyone a drop. A
 `Claims` tab without the `late_drop_at` column refuses late claims with an error the client retries;

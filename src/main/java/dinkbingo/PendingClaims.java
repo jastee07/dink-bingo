@@ -72,6 +72,7 @@ public class PendingClaims {
     private final BingoClient bingoClient;
     private final ConfigManager configManager;
     private final Gson gson;
+    private final DropPictures pictures;
     private final Clock clock;
 
     // Everything below is guarded by this.
@@ -100,11 +101,17 @@ public class PendingClaims {
     };
 
     @Inject
-    public PendingClaims(BingoClient bingoClient, ConfigManager configManager, Gson gson) {
-        this(bingoClient, configManager, gson, Clock.systemUTC());
+    public PendingClaims(
+        BingoClient bingoClient, ConfigManager configManager, Gson gson, DropPictures pictures
+    ) {
+        this(bingoClient, configManager, gson, pictures, Clock.systemUTC());
     }
 
-    PendingClaims(BingoClient bingoClient, ConfigManager configManager, Gson gson, Clock clock) {
+    PendingClaims(
+        BingoClient bingoClient, ConfigManager configManager, Gson gson, DropPictures pictures,
+        Clock clock
+    ) {
+        this.pictures = pictures;
         this.bingoClient = bingoClient;
         this.configManager = configManager;
         this.gson = gson;
@@ -163,6 +170,7 @@ public class PendingClaims {
      * claim id returns the original answer, and it is announced then.
      */
     public void release() {
+        pictures.saveAll();
         synchronized (this) {
             releaseLocked();
         }
@@ -200,6 +208,7 @@ public class PendingClaims {
     public CompletableFuture<ClaimOutcome> submit(ClaimRequest request) {
         PendingClaim claim = PendingClaim.of(request);
         long sentIn;
+        pictures.take(claim.getClaimId(), claim.getItemName());
         synchronized (this) {
             sentIn = generation;
             if (claim.getRsn() != null && claims.size() < MAX_CLAIMS) {
@@ -323,8 +332,14 @@ public class PendingClaims {
                 }
             }
         }
+        boolean pictureSaved = false;
+        if (decided) {
+            pictures.drop(id);
+        } else {
+            pictureSaved = pictures.save(id);
+        }
         changeListener.run();
-        return new ClaimOutcome(claim, response, decided, held);
+        return new ClaimOutcome(claim, response, decided, held, pictureSaved);
     }
 
     private void backOff(@Nullable String error, boolean noAnswer) {

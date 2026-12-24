@@ -20,4 +20,7 @@ public class ClaimOutcome {
 
     /** Whether an undecided claim is held to be retried. False only when the queue was full. */
     boolean held;
+
+    /** Whether a picture taken at the drop was saved on this computer. */
+    boolean pictureSaved;
 }

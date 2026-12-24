@@ -817,6 +817,12 @@ public class BingoPlugin extends Plugin {
     }
 
     private static String describeUndecided(ClaimOutcome outcome) {
+        return describeFailure(outcome) + (outcome.isPictureSaved()
+            ? " A picture of the drop is in your RuneLite screenshots, under "
+                + DropPictures.FOLDER + "." : "");
+    }
+
+    private static String describeFailure(ClaimOutcome outcome) {
         ClaimResponse response = outcome.getResponse();
         String item = outcome.getClaim().getItemName();
         if (outcome.isHeld()) {

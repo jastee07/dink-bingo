@@ -101,7 +101,8 @@ class BingoPluginLifecycleTest {
         inject("config", config);
         inject("bingoClient", bingoClient);
         inject("detector", detector);
-        pendingClaims = new PendingClaims(bingoClient, savedConfig.manager, new Gson());
+        pendingClaims = new PendingClaims(bingoClient, savedConfig.manager, new Gson(),
+            mock(DropPictures.class));
         inject("pendingClaims", pendingClaims);
         inject("announcer", announcer);
         inject("panel", panel);

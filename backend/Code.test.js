@@ -1998,7 +1998,13 @@ function organizerWorld(tabs) {
     Utilities: {
       getUuid: () => "00000000-0000-4000-8000-" + String(++world.uuid).padStart(12, "0"),
       parseDate: context.Utilities.parseDate,
-      formatDate: () => "2026-01-20 12.00.00",
+      formatDate(date, zone, format) {
+        assert.strictEqual(zone, "America/New_York", "times are written in the sheet's zone");
+        // Winter dates, when that zone is UTC-05:00.
+        return format.endsWith(" z") ?
+          new Date(date.getTime() - 5 * 60 * 60 * 1000).toISOString().slice(0, 16)
+            .replace("T", " ") + " EST" : "2026-01-20 12.00.00";
+      },
       sleep(ms) {
         events.push("sleep");
         world.sleep = { ms, held: world.held };
@@ -2450,10 +2456,14 @@ assert.strictEqual(acceptedLate.late, true, "the client is told, so it can label
 const lateRow = ended.rows("Claims")[3];
 assert.strictEqual(lateRow[11].getTime(), inTime, "the row is marked with the reported time");
 assert(lateRow[6].getTime() > windowEnd.getTime(), "claimed_at stays the time it was recorded");
-assert(ended.rows("Audit")[2][4].startsWith("LATE CLAIM"));
+const inTimeEst = ended.context.sheetTime(new Date(inTime));
+assert(/^\d{4}-\d\d-\d\d \d\d:\d\d EST$/.test(inTimeEst));
+assert(ended.rows("Audit")[2][4].startsWith("LATE CLAIM, drop reported at " + inTimeEst));
+assert.strictEqual(acceptedLate.dropTime, inTimeEst, "the post can use the sheet's time zone");
 const lateReplay = claimTo(ended, lateClaim());
-assert.deepStrictEqual([lateReplay.status, lateReplay.replay, lateReplay.late],
-  ["claimed", true, true]);
+assert.deepStrictEqual(
+  [lateReplay.status, lateReplay.replay, lateReplay.late, lateReplay.dropTime],
+  ["claimed", true, true, inTimeEst]);
 assert.strictEqual(ended.rows("Claims").length, 4);
 assert.strictEqual(claimTo(ended, lateClaim({ claimId: "late-2" })).late, false,
   "a duplicate is not a late claim");
@@ -2481,6 +2491,12 @@ assert(Array.from(ended.context.collectEventFindings(new Date())).some(f =>
   assert.strictEqual(claimTo(world, lateClaim(overrides)).status, "event_closed", label);
   assert.strictEqual(world.rows("Claims").length, 3, label);
   assert(reason.test(world.rows("Audit")[2][4]), label + ": " + world.rows("Audit")[2][4]);
+  // A drop that could be decided by hand leaves everything needed for that.
+  if (typeof lateClaim(overrides).droppedAt === "number" && lateClaim(overrides).eventId) {
+    assert(/^NOT COUNTED, drop reported at .* EST: /.test(world.rows("Audit")[2][4]), label);
+    assert(world.rows("Audit")[2][5].includes("droppedAt"), label);
+    assert.strictEqual(world.rows("Attempts")[2][1], "alex", label);
+  }
   if (hours !== undefined) world.tabs.get("Config").cells[6][1] = 24;
   const again = claimTo(world, lateClaim(overrides));
   assert.deepStrictEqual([again.status, again.replay], ["event_closed", true], label);

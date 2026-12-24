@@ -116,6 +116,9 @@ public class BingoResponses {
         boolean replay;
         /** Accepted after the event ended, for a drop from before it. */
         boolean late;
+        /** The drop time sent with the claim, written in the spreadsheet's time zone. */
+        @Nullable
+        String dropTime;
         @Nullable
         String team;
         @Nullable

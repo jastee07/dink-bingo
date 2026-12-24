@@ -34,6 +34,8 @@ with a reversible test tile separately when the change affects the Dink handoff.
 - `BingoClient.java`: Apps Script board/claim HTTP client and retry behavior.
 - `PendingClaims.java`, `PendingClaim.java`, `ClaimOutcome.java`: the saved queue every claim goes
   through until the backend decides it. `PendingClaimsView.java` lists it in the sidebar.
+- `DropPictures.java`: a picture of each drop, saved on the player's computer only if its claim has to
+  wait. Dink's external message has no field for an image, so it cannot be part of the post.
 - `BingoAnnouncer.java`: Dink external-plugin payload; this is the screenshot/Discord boundary.
 - `BingoPanel.java`: sidebar board, refresh control, the local search/filter/sort strip, and
   the readiness report view.

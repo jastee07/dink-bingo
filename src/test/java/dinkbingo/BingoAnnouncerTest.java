@@ -82,6 +82,15 @@ class BingoAnnouncerTest {
         assertTrue(fields.contains("2026-01-10 16:58 UTC"), fields);
         assertTrue(fields.contains("after the event ended"), fields);
         assertTrue(fields.contains("not at the drop"), fields);
+
+        // A current backend words it in the organizer's time zone.
+        late.setDropTime("2026-01-10 11:58 EST");
+        announcer.announce(late, "Abyssal demon", Instant.parse("2026-01-10T16:58:30Z"));
+        ArgumentCaptor<PluginMessage> posts = ArgumentCaptor.forClass(PluginMessage.class);
+        verify(eventBus, times(2)).post(posts.capture());
+        fields = String.valueOf(posts.getValue().getData().get("fields"));
+        assertTrue(fields.contains("2026-01-10 11:58 EST"), fields);
+        assertFalse(fields.contains("UTC"), fields);
     }
 
     @Test

@@ -42,6 +42,7 @@ class PendingClaimsTest {
 
     private final BingoClient client = mock(BingoClient.class);
     private final FakeConfig config = new FakeConfig();
+    private final DropPictures pictures = mock(DropPictures.class);
     private final TestClock clock = new TestClock();
     private final List<ClaimOutcome> outcomes = new ArrayList<>();
     private PendingClaims pending;
@@ -118,6 +119,24 @@ class PendingClaimsTest {
 
         assertEquals(1, waiting(newRun()));
         assertEquals(2, config.saved.size(), config.saved.toString());
+    }
+
+    /** Taken at the drop whatever happens next, but only kept if the claim has to wait. */
+    @Test
+    void theDropIsPicturedAndThePictureIsOnlySavedForAClaimThatWaits() {
+        when(pictures.save("a-1")).thenReturn(true);
+
+        assertTrue(pending.submit(claim("a-1", 1)).join().isPictureSaved());
+        answerFirst(response(BingoResponses.CLAIMED));
+        assertFalse(pending.submit(claim("a-2", 2)).join().isPictureSaved());
+
+        verify(pictures).take("a-1", "Abyssal whip");
+        verify(pictures).take("a-2", "Abyssal whip");
+        verify(pictures).drop("a-2");
+        verify(pictures, never()).save("a-2");
+
+        pending.release();
+        verify(pictures).saveAll();
     }
 
     // ------------------------------------------------------------------
@@ -377,7 +396,7 @@ class PendingClaimsTest {
     // ------------------------------------------------------------------
 
     private PendingClaims newRun() {
-        PendingClaims run = new PendingClaims(client, config.manager, new Gson(), clock);
+        PendingClaims run = new PendingClaims(client, config.manager, new Gson(), pictures, clock);
         run.load();
         return run;
     }

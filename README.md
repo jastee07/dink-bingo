@@ -140,9 +140,11 @@ A retry is always the same claim, so a drop the sheet already recorded is never 
 - A drop from before the event ended still counts if it arrives within the organizer's
   [late claim period](backend/README.md#late-claims), 24 hours by default.
 - A claim accepted after a delay is announced with its original drop time and labelled. **Its
-  screenshot is taken when the claim is accepted, so it may not show the drop.** The plugin
-  can ask Dink for a picture but does not take or send one itself, and asking at the moment of the
-  drop would announce a claim the sheet has not accepted. If the claim matters, take your own screenshot of the drop when chat says it is not claimed yet.
+  screenshot is taken when the claim is accepted, so it may not show the drop.** Dink takes a picture
+  when it is told to announce something and cannot be given an earlier one. The plugin therefore also
+  takes one at the drop and, if the claim has to wait, saves it on your computer in RuneLite's
+  screenshots folder under `Bingo drops`. It is not sent anywhere; show it to the organizer if they
+  ask. Turning off **Send Screenshot** turns this off too.
 - Up to 25 claims are kept. RuneLite writes its settings to disk periodically and when it closes, so
   a crash right after a drop can still lose it.
 - With a backend too old to identify its events, claims are kept only until RuneLite closes.

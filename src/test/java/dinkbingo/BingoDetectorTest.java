@@ -26,6 +26,7 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
+import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -68,7 +69,8 @@ class BingoDetectorTest {
         when(itemManager.canonicalize(anyInt())).thenAnswer(inv -> inv.getArgument(0));
         when(bingoClient.submitClaim(any())).thenReturn(new CompletableFuture<>());
 
-        pendingClaims = new PendingClaims(bingoClient, new FakeConfig().manager, new Gson());
+        pendingClaims = new PendingClaims(bingoClient, new FakeConfig().manager, new Gson(),
+            mock(DropPictures.class));
         detector = new BingoDetector(client, itemManager, config, bingoClient, pendingClaims);
         detector.setBoard(board(open(WHIP, "Abyssal whip"), open(SCROLL, "Dexterous prayer scroll")));
     }

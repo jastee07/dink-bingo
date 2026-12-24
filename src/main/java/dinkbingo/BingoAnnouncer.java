@@ -130,11 +130,14 @@ public class BingoAnnouncer {
             fields.add(field("Source", source, true));
         }
         if (droppedAt != null) {
-            fields.add(field("Drop Time", DROP_TIME_FORMAT.format(droppedAt)
-                + " (from the player's computer)", false));
+            // The organizer's time zone when the backend gave it, so it reads like the Sheet.
+            String dropTime = claim.getDropTime() == null || claim.getDropTime().trim().isEmpty()
+                ? DROP_TIME_FORMAT.format(droppedAt) : BingoErrors.summarize(claim.getDropTime());
+            fields.add(field("Drop Time", dropTime + " (from the player's computer)", false));
             fields.add(field(claim.isLate() ? "Late Claim" : "Delayed Claim",
                 (claim.isLate() ? "Recorded after the event ended. " : "Recorded after a delay. ")
-                    + "Any screenshot was taken when the claim was recorded, not at the drop.",
+                    + "Any screenshot was taken when the claim was recorded, not at the drop. "
+                    + "The player may have one from the drop saved on their computer.",
                 false));
         }
         data.put("fields", fields);
