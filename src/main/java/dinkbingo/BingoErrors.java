@@ -52,6 +52,18 @@ final class BingoErrors {
             "that claim id was already used for a different drop, so nothing was claimed. "
                 + "Tell the organizer if this keeps happening."),
 
+        BAD_CLAIM_ID(
+            "bad_claim_id",
+            "The backend rejected the request. Check the Apps Script deployment.",
+            "the backend could not use that claim id, so nothing was claimed. "
+                + "Tell the organizer if this keeps happening."),
+
+        RATE_LIMITED(
+            "rate_limited",
+            "Too many requests. Wait a few minutes, then press Refresh.",
+            "too many claims were sent under your name, so nothing was claimed. "
+                + "Tell the organizer, who may need to add this drop by hand."),
+
         /**
          * A claim the backend could read and refused because the player name or the item id
          * was missing. The current deployment returns this for a null local player or a

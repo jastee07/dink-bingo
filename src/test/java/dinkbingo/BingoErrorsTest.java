@@ -27,9 +27,15 @@ class BingoErrorsTest {
             "a missing name or item id is not an out-of-date deployment: " + badRequest);
         assertFalse(badRequest.toLowerCase().contains("out of date"), badRequest);
 
+        String rateLimited = BingoErrors.describeClaimError("rate_limited");
+        assertTrue(rateLimited.contains("too many claims"), rateLimited);
+        assertFalse(rateLimited.contains("reach"),
+            "a refused claim is not a connection failure: " + rateLimited);
+        assertFalse(rateLimited.contains("connection"), rateLimited);
+
         // Whatever the reason, the player is told plainly that the drop did not count.
         for (String code : new String[] {"bad_token", "lock_timeout", "claim_id_conflict",
-            "bad_json", "bad_request", "post_required", "unknown_action"}) {
+            "bad_claim_id", "rate_limited", "bad_json", "bad_request", "post_required", "unknown_action"}) {
             String message = BingoErrors.describeClaimError(code);
             assertTrue(message.startsWith("Bingo: "), code + " must read like every other line");
             assertTrue(message.contains("nothing was claimed"),
@@ -42,7 +48,8 @@ class BingoErrorsTest {
     @Test
     void bothSurfacesExplainTheSameReason() {
         // The panel and the chat line come from one table, so neither can be reworded alone.
-        for (String code : new String[] {"bad_token", "lock_timeout", "bad_request"}) {
+        for (String code : new String[] {"bad_token", "lock_timeout", "bad_request",
+            "bad_claim_id", "rate_limited"}) {
             assertFalse(BingoErrors.describeBoardError(code).startsWith("Backend error: "),
                 code + " must be a recognized reason on the board path too");
             assertFalse(BingoErrors.describeClaimError(code).contains("refused the claim: "),
@@ -60,6 +67,7 @@ class BingoErrorsTest {
         assertTrue(BingoErrors.isBusy("lock_timeout"));
         assertTrue(BingoErrors.isBusy(" lock_timeout "));
         assertFalse(BingoErrors.isBusy("bad_token"));
+        assertFalse(BingoErrors.isBusy("rate_limited"));
         assertFalse(BingoErrors.isBusy(null));
     }
 
