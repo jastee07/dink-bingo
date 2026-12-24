@@ -54,6 +54,16 @@ var LOCK_TIMEOUT_MS = 5000;
 var AUTH_REJECT_BUCKET_MS = 60 * 60 * 1000;
 var AUTH_REJECT_TTL_SECONDS = 6 * 60 * 60;
 
+// How many new claims one player may submit per window. See claimAllowed.
+var CLAIM_CAP = 30;
+var CLAIM_CAP_WINDOW_MS = 10 * 60 * 1000;
+// Attempts at one admitted claim that are not counted again. The client makes at most four.
+var CLAIM_FREE_ATTEMPTS = 8;
+
+// The client sends a UUID. Requiring a hyphen also keeps out names every object already has,
+// such as "constructor", which would look like a claim that was already recorded.
+var CLAIM_ID_PATTERN = /^(?=.*-)[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
@@ -166,9 +176,29 @@ function handleClaim(body) {
 
   var rsn = normalizeRsn(body.rsn);
   var itemId = parseInt(body.itemId, 10);
+
+  // The cap comes before anything that can append a row, including the Audit row for an
+  // unreadable Teams tab, so that failure is held until the request has been counted.
+  var roster = null;
+  var rosterError = null;
+  try {
+    roster = readRoster();
+  } catch (err) {
+    rosterError = err;
+  }
+  if (!claimAllowed(roster, rsn, itemId, body.claimId)) {
+    // Deliberately no Audit row and no lock: both are what the cap protects.
+    return json({ status: 'error', error: 'rate_limited', retryable: false });
+  }
+  if (rosterError) throw rosterError;
+
   if (!rsn || isNaN(itemId)) {
     audit(rsn, body.itemId, 'bad_request', body, '');
     return json({ status: 'error', error: 'bad_request' });
+  }
+  if (!claimIdUsable(body.claimId)) {
+    audit(rsn, itemId, 'bad_request', body, 'claim_id is not letters, digits, and hyphens');
+    return json({ status: 'error', error: 'bad_claim_id', retryable: false });
   }
 
   // Read Items and Teams before taking the lock. A full getDataRange() round trip is the slow
@@ -185,7 +215,6 @@ function handleClaim(body) {
   // already committed must replay rather than turn into not_on_team: the client treats
   // not_on_team as resolved, so it would stop retrying and never announce a real claim.
   var catalog = readTiles();
-  var roster = readRoster();
 
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
@@ -313,7 +342,7 @@ function handleClaim(body) {
       contribution.itemName,
       contribution.rsn,
       contribution.claimedAt,
-      contribution.claimId,
+      claimIdText(contribution.claimId),
       contribution.source,
       contribution.progressAfter,
       contribution.completedTile
@@ -447,6 +476,24 @@ function sheetText(value) {
   if (typeof value !== 'string' || value.length === 0) return value;
   if (FORMULA_PREFIX.indexOf(value.charAt(0)) !== -1) return "'" + value;
   return value;
+}
+
+/**
+ * Whether a claim id reads back from the sheet exactly as it was sent.
+ *
+ * Replay compares the request with the stored cell. Sheets drops a leading apostrophe, so an
+ * id starting with one would never match its own row: sending it twice would record it twice,
+ * and readClaims refuses the whole tab when two rows share an id. A missing id is fine, since
+ * the backend generates one.
+ */
+function claimIdUsable(claimId) {
+  if (claimId == null || claimId === '') return true;
+  return typeof claimId === 'string' && CLAIM_ID_PATTERN.test(claimId);
+}
+
+/** Store a claim id as text, or Sheets would turn one such as "2026-01-10" into a date. */
+function claimIdText(claimId) {
+  return "'" + claimId;
 }
 
 /**
@@ -690,7 +737,7 @@ function recordAttempt(attempts, claimId, fields) {
   if (attempts === null || !claimId || attempts[claimId]) return;
   try {
     appendSheetRow(sheet(SHEET_ATTEMPTS), [
-      claimId,
+      claimIdText(claimId),
       fields.rsn || '',
       fields.team || '',
       fields.itemId == null ? '' : fields.itemId,
@@ -1004,6 +1051,64 @@ function noteRejectedAuth(kind) {
   } catch (err) {
     // Diagnostics must never break or slow a request.
     console.error('auth rejection counter unavailable');
+  }
+}
+
+/**
+ * Whether an authenticated claim is within its player's allowance.
+ *
+ * Every claim can append to Claims, Attempts, or Audit and holds the script lock while it
+ * does, so one holder of the event token could otherwise fill the sheet and starve real drops.
+ *
+ * The RSN is whatever the caller says it is. Names that are not on the Teams tab therefore
+ * share one allowance; otherwise inventing names would be a way around the cap.
+ *
+ * Further attempts at an admitted claim are not counted. Its row may already be committed,
+ * and refusing the retry would turn an accepted claim into a rejection. That is limited too,
+ * because an attempt that fails can still write an Audit row.
+ *
+ * The counters live in the script cache, never the sheet. Reads and writes are not atomic, so
+ * simultaneous requests can slightly exceed the cap; do not add a lock to make it exact. If the
+ * cache is unavailable claims go through, because losing a real drop is worse.
+ */
+function claimAllowed(roster, rsn, itemId, claimId) {
+  try {
+    var cache = CacheService.getScriptCache();
+    if (!cache) return true;
+    var ttlSeconds = 2 * CLAIM_CAP_WINDOW_MS / 1000;
+    // Cache keys are limited to 250 characters and the name is caller-controlled. Nothing here
+    // may throw on a strange one, because the catch below lets the claim through.
+    var name = String(rsn || '').replace(/[^a-z0-9 -]/g, '?').slice(0, 60);
+
+    var attemptKey = null;
+    var attemptCount = 0;
+    if (claimId && claimIdUsable(claimId)) {
+      attemptKey = 'claim_try_' + claimId + '_' + itemId + '_' + name;
+      attemptCount = parseInt(cache.get(attemptKey), 10) || 0;
+      if (attemptCount > 0 && attemptCount < CLAIM_FREE_ATTEMPTS) {
+        cache.put(attemptKey, String(attemptCount + 1), ttlSeconds);
+        return true;
+      }
+    }
+
+    var listed = rsn && roster && rosterMember(roster, rsn);
+    var key = 'claim_cap_' + Math.floor(new Date().getTime() / CLAIM_CAP_WINDOW_MS) + '_' +
+      (listed ? 'player_' + name : 'unlisted');
+    var count = parseInt(cache.get(key), 10) || 0;
+    if (count >= CLAIM_CAP) {
+      if (count === CLAIM_CAP) {
+        // One line per player per window, for the reason given in noteRejectedAuth.
+        cache.put(key, String(count + 1), ttlSeconds);
+        console.warn('claim cap reached; further claims in this window are refused, not logged');
+      }
+      return false;
+    }
+    cache.put(key, String(count + 1), ttlSeconds);
+    if (attemptKey && attemptCount === 0) cache.put(attemptKey, '1', ttlSeconds);
+    return true;
+  } catch (err) {
+    console.error('claim cap unavailable');
+    return true;
   }
 }
 

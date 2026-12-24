@@ -39,15 +39,19 @@ const sheetReadsUnderLock = [];
 // Rejected-auth diagnostics live here instead of the Audit tab; see noteRejectedAuth.
 const scriptCache = {};
 
-// Sheets treats a leading apostrophe in front of =, +, -, or @ as a text marker, not as
-// cell content. Keep this prefix list in sync with FORMULA_PREFIX in Code.gs. The raw row
+// Sheets treats any leading apostrophe as a text marker, not as cell content. The raw row
 // in `sheets` keeps the marker (so a test can see the cell was stored as text). getValues()
-// returns the original characters, which is what replay compares.
+// returns the text without it, which is what replay compares.
 function sheetCellValue(cell) {
-  if (typeof cell === "string" && cell.charAt(0) === "'" && "=+-@".indexOf(cell.charAt(1)) !== -1) {
-    return cell.slice(1);
-  }
-  return cell;
+  return typeof cell === "string" && cell.charAt(0) === "'" ? cell.slice(1) : cell;
+}
+
+// Every claim in this file arrives at once as far as the clock is concerned, so sections that
+// are not about the claim cap start from a new window.
+function clearClaimCounters() {
+  Object.keys(scriptCache)
+    .filter(key => key.startsWith("claim_"))
+    .forEach(key => delete scriptCache[key]);
 }
 
 function fakeSheet(name) {
@@ -735,7 +739,7 @@ assert.strictEqual(
 
 // Visibility is retained out-of-band, bounded by a coarse time bucket rather than one record
 // per attempt, and never records the attempted credential.
-const rejectionKeys = Object.keys(scriptCache);
+const rejectionKeys = Object.keys(scriptCache).filter(key => key.startsWith("auth_reject_"));
 assert.strictEqual(
   rejectionKeys.length,
   2,
@@ -1333,7 +1337,7 @@ function assertRejectClaimRecorded(label, request, mutate, freshRequest) {
   assert.strictEqual(auditAdded.length, 1, label + " writes one Audit row");
   assert.strictEqual(attemptsAdded.length, 1, label + " writes one Attempts row");
   assert.strictEqual(String(auditAdded[0][3]), first.status, label + " Audit result");
-  assert.strictEqual(String(attemptsAdded[0][0]), request.claimId, label + " Attempts claim id");
+  assert.strictEqual(sheetCellValue(attemptsAdded[0][0]), request.claimId, label + " Attempts claim id");
   assert.strictEqual(String(attemptsAdded[0][4]), first.status, label + " Attempts status");
   assert.strictEqual(sheets.Claims.length, claimsBefore, label + " writes no Claims row");
 
@@ -1374,6 +1378,7 @@ function assertRejectClaimRecorded(label, request, mutate, freshRequest) {
 }
 
 function resetClaimWorld() {
+  clearClaimCounters();
   sheets.Items = [
     ["tile_id", "tile_name", "item_id", "item_name", "points", "required_count", "notes"],
     ["rare-drop", "Any rare drop", 4151, "Abyssal whip", 3, 1, ""],
@@ -1473,7 +1478,7 @@ Object.keys(rejectClaimSnapshot).forEach(name => {
 // ---------------------------------------------------------------------------
 // Caller-controlled cells are stored as text, never as formulas (#59).
 //
-// The event token is enough to send source, claimId, itemName, or rsn starting with
+// The event token is enough to send source, itemName, or rsn starting with
 // =, +, -, or @. Those cells share a spreadsheet with admin_token. The raw row keeps
 // Sheets' leading apostrophe; getValues() (and therefore replay) sees the original text.
 // ---------------------------------------------------------------------------
@@ -1533,7 +1538,7 @@ const collection = output(context.handleClaim({
 }));
 assert.strictEqual(collection.status, "claimed");
 assert.strictEqual(sheets.Claims[1][sourceColumn], "Collection log");
-assert.strictEqual(sheets.Claims[1][claimIdColumn], "collection-log-1");
+assert.strictEqual(sheets.Claims[1][claimIdColumn], "'collection-log-1");
 assert.strictEqual(sheets.Claims[1][claimItemColumn], "Bandos chestplate");
 const collectionReplay = output(context.handleClaim({
   token: "participant-secret",
@@ -1545,7 +1550,7 @@ assert.strictEqual(collectionReplay.replay, true);
 assert.strictEqual(sheets.Claims.length, 2, "a normal claim id still replays from the sheet");
 
 const formulaSource = '=IMPORTDATA("https://example.invalid/sheet")';
-const formulaClaimId = "+1+1";
+const formulaClaimId = "formula-source-1";
 const accepted = output(context.handleClaim({
   token: "participant-secret",
   rsn: "Jake",
@@ -1581,11 +1586,11 @@ const formulaReplay = output(context.handleClaim({
 }));
 assert.strictEqual(formulaReplay.status, "claimed");
 assert.strictEqual(formulaReplay.replay, true);
-assert.strictEqual(sheets.Claims.length, 3, "a formula-shaped claim id must replay, not claim twice");
+assert.strictEqual(sheets.Claims.length, 3, "a claim with a formula-shaped source must replay, not claim twice");
 assert.strictEqual(sheets.Audit.length, 3, "an accepted replay writes no second audit row");
 
 const attemptSource = "@SUM(A1)";
-const attemptClaimId = "-1+1";
+const attemptClaimId = "formula-item-1";
 const attemptItemName = "@Coins";
 const offBoard = output(context.handleClaim({
   token: "participant-secret",
@@ -1626,7 +1631,7 @@ const offBoardReplay = output(context.handleClaim({
 assert.strictEqual(offBoardReplay.status, "not_on_board");
 assert.strictEqual(offBoardReplay.replay, true);
 assert.strictEqual(offBoardReplay.itemName, attemptItemName);
-assert.strictEqual(sheets.Attempts.length, 2, "a formula-shaped rejection claim id must replay");
+assert.strictEqual(sheets.Attempts.length, 2, "a rejection with formula-shaped text must replay");
 
 const formulaRsn = '=IMPORTRANGE("https://docs.google.com/spreadsheets/d/x","Config!A1")';
 const rsnRejection = output(context.handleClaim({
@@ -1639,7 +1644,7 @@ const rsnRejection = output(context.handleClaim({
 }));
 assert.strictEqual(rsnRejection.status, "not_on_team");
 const rsnAttempt = sheets.Attempts[sheets.Attempts.length - 1];
-assert.strictEqual(rsnAttempt[attemptClaimColumn], "formula-rsn-1");
+assert.strictEqual(rsnAttempt[attemptClaimColumn], "'formula-rsn-1");
 assert.strictEqual(rsnAttempt[attemptRsnColumn], "'" + formulaRsn.toLowerCase());
 const rsnAudit = sheets.Audit[sheets.Audit.length - 1];
 assert.strictEqual(rsnAudit[1], "'" + formulaRsn.toLowerCase());
@@ -1665,6 +1670,156 @@ assert.strictEqual(lockDepth, 0, "the formula-text paths released the script loc
 Object.keys(formulaSnapshot).forEach(name => {
   sheets[name] = formulaSnapshot[name];
 });
+
+// ---------------------------------------------------------------------------
+// A claim id must read back from the sheet exactly as it was sent.
+//
+// Sheets drops a leading apostrophe, so "'x" was stored as "x" and never matched its own row.
+// Sending it for two tiles credited both under one id, and readClaims then refused the tab, which
+// stopped every board fetch and claim in the event.
+// ---------------------------------------------------------------------------
+
+resetClaimWorld();
+["'=x", "'abc", "=1-1", "+1-1", "-1", "@a-b", " a-b", "a-b ", "a-b\n", "a_b-c", "abc", "007",
+  "constructor", "__proto__", "a".repeat(64) + "-", 7, true, ["a-b"], {}].forEach(claimId => {
+  clearClaimCounters();
+  const claimsBefore = sheets.Claims.length;
+  const attemptsBefore = sheets.Attempts.length;
+  const auditBefore = sheets.Audit.length;
+  const label = JSON.stringify(claimId);
+  const answer = output(context.handleClaim(participantClaim({ claimId, itemId: 4151 })));
+  assert.strictEqual(answer.status, "error", label);
+  assert.strictEqual(answer.error, "bad_claim_id", label);
+  assert.strictEqual(answer.retryable, false, label);
+  assert.strictEqual(sheets.Claims.length, claimsBefore, label + " writes no Claims row");
+  assert.strictEqual(sheets.Attempts.length, attemptsBefore, label + " writes no Attempts row");
+  assert.strictEqual(sheets.Audit.length, auditBefore + 1, label + " is audited");
+});
+assert.strictEqual(lockDepth, 0);
+
+// What the plugin sends, and an id Sheets would otherwise turn into a date.
+clearClaimCounters();
+["123e4567-e89b-42d3-a456-426614174000", "2026-01-10"].forEach((claimId, index) => {
+  const request = participantClaim({ claimId, itemId: [111, 222][index] });
+  assert.strictEqual(output(context.handleClaim(request)).replay, false);
+  assert.strictEqual(sheets.Claims[sheets.Claims.length - 1][7], "'" + claimId, "stored as text");
+  assert.strictEqual(output(context.handleClaim(request)).replay, true);
+});
+const rejectedAsText = participantClaim({ claimId: "2026-01-11", itemId: 995 });
+assert.strictEqual(output(context.handleClaim(rejectedAsText)).status, "not_on_board");
+assert.strictEqual(sheets.Attempts[sheets.Attempts.length - 1][0], "'2026-01-11");
+assert.strictEqual(output(context.handleClaim(rejectedAsText)).replay, true);
+
+// An omitted id is still allowed; the backend generates one.
+assert.strictEqual(output(context.handleClaim(participantClaim({ itemId: 4151 }))).status, "claimed");
+
+// ---------------------------------------------------------------------------
+// Authenticated claim traffic is capped per player (#67).
+// ---------------------------------------------------------------------------
+
+const sheetRows = () => ["Claims", "Attempts", "Audit"]
+  .reduce((total, name) => total + sheets[name].length, 0);
+const assertRateLimited = (request, label) => {
+  const rowsBefore = sheetRows();
+  const realLock = context.LockService.getScriptLock;
+  context.LockService.getScriptLock = () => { throw new Error("a capped claim took the lock"); };
+  try {
+    const answer = output(context.doPost({ postData: { contents: JSON.stringify(request) } }));
+    assert.deepStrictEqual(answer, { status: "error", error: "rate_limited", retryable: false }, label);
+  } finally {
+    context.LockService.getScriptLock = realLock;
+  }
+  assert.strictEqual(sheetRows(), rowsBefore, label + " appends nothing");
+};
+const spend = (count, overrides) => {
+  for (let i = 0; i < count; i++) {
+    const answer = output(context.handleClaim(participantClaim(
+      Object.assign({ claimId: "spend-" + i, itemId: 995 }, overrides && overrides(i)))));
+    assert.notStrictEqual(answer.error, "rate_limited", "claim " + (i + 1) + " is under the cap");
+  }
+};
+
+// The last claim under the cap is accepted, and its retries still replay once the cap is reached.
+resetClaimWorld();
+sheets.Teams.push(["sam", "Team Two"]);
+spend(context.CLAIM_CAP - 1);
+const lastUnderCap = participantClaim({ claimId: "last-under-cap", itemId: 4151 });
+assert.strictEqual(output(context.handleClaim(lastUnderCap)).status, "claimed");
+assertRateLimited(participantClaim({ claimId: "over-cap-1", itemId: 111 }), "a new claim over the cap");
+for (let retry = 2; retry <= 4; retry++) {
+  const replayed = output(context.handleClaim(lastUnderCap));
+  assert.strictEqual(replayed.status, "claimed", "attempt " + retry);
+  assert.strictEqual(replayed.replay, true, "attempt " + retry);
+}
+assert.strictEqual(output(context.handleClaim(participantClaim({ claimId: "spend-0", itemId: 995 }))).replay,
+  true, "a recorded rejection replays too");
+
+// Retrying is not a way around the cap, and neither is reusing an admitted id for another item.
+for (let i = 0; i < context.CLAIM_FREE_ATTEMPTS; i++) context.handleClaim(lastUnderCap);
+assertRateLimited(lastUnderCap, "endless retries");
+assertRateLimited(participantClaim({ claimId: "spend-1", itemId: 111 }), "an admitted id for another item");
+assertRateLimited(participantClaim({ rsn: "JAKE", claimId: "over-cap-2", itemId: 111 }), "another spelling");
+
+// One player at the cap does not stop another, and the next window starts fresh.
+assert.strictEqual(output(context.handleClaim(
+  participantClaim({ rsn: "Sam", claimId: "sam-1", itemId: 111 }))).status, "progress");
+const contextDate = vm.runInContext("Date", context);
+context.Date = class extends contextDate {
+  constructor(...args) {
+    super(...(args.length ? args : [contextDate.now() + context.CLAIM_CAP_WINDOW_MS]));
+  }
+};
+try {
+  assert.strictEqual(output(context.handleClaim(
+    participantClaim({ claimId: "next-window", itemId: 111 }))).status, "progress");
+} finally {
+  context.Date = contextDate;
+}
+
+// Invented names share one allowance, however strange, and so do requests with no usable name.
+resetClaimWorld();
+spend(context.CLAIM_CAP, i => ({ rsn: "stranger " + i }));
+assertRateLimited(participantClaim({ rsn: "one more", claimId: "stranger-x", itemId: 4151 }), "a new name");
+assertRateLimited(participantClaim({ rsn: "\ud800", claimId: "stranger-y", itemId: 4151 }), "a lone surrogate");
+assertRateLimited(participantClaim({ rsn: "", itemId: "x" }), "a request with no name");
+assert.strictEqual(output(context.handleClaim(
+  participantClaim({ claimId: "jake-still-ok", itemId: 4151 }))).status, "claimed");
+
+// Requests that fail validation spend the allowance, because each one is audited.
+resetClaimWorld();
+spend(context.CLAIM_CAP, () => ({ claimId: "'bad" }));
+assertRateLimited(participantClaim({ claimId: "'bad", itemId: 4151 }), "malformed claim ids");
+
+// So does an unreadable Teams tab, which fails before the claim reaches the lock.
+resetClaimWorld();
+const teamsTab = sheets.Teams;
+delete sheets.Teams;
+const brokenTeams = () => output(context.doPost({ postData: { contents: JSON.stringify(
+  participantClaim({ itemId: 4151 })) } }));
+for (let i = 0; i < context.CLAIM_CAP; i++) assert.notStrictEqual(brokenTeams().error, "rate_limited");
+assertRateLimited(participantClaim({ itemId: 4151 }), "a broken Teams tab");
+sheets.Teams = teamsTab;
+
+// Nothing in the cache is a credential, and every key fits the service's limit.
+clearClaimCounters();
+context.handleClaim(participantClaim({
+  rsn: "x".repeat(5000), claimId: "a-" + "b".repeat(62), itemId: 1e21 }));
+Object.keys(scriptCache).forEach(key => {
+  assert(key.length <= 250, "cache key is too long: " + key.length);
+  assert(!key.includes("participant-secret"));
+});
+
+// A cache outage must not cost anyone a drop.
+resetClaimWorld();
+const realCache = context.CacheService.getScriptCache;
+context.CacheService.getScriptCache = () => { throw new Error("cache down"); };
+try {
+  assert.strictEqual(output(context.handleClaim(
+    participantClaim({ claimId: "no-cache", itemId: 4151 }))).status, "claimed");
+} finally {
+  context.CacheService.getScriptCache = realCache;
+}
+assert.strictEqual(lockDepth, 0);
 
 // ---------------------------------------------------------------------------
 // Organizer tools: validateEvent (#47) and startNewEvent (#40).
