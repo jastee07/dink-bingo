@@ -29,6 +29,11 @@ updates:
       # Held at 4.11.0 against the RuneLite client's own Mockito 3.1.0.
       - dependency-name: "org.mockito:mockito-core"
 
+      # Held at 3.14.9 to match the OkHttp the RuneLite client ships. A newer
+      # mockwebserver pulls a newer OkHttp onto the test classpath, so tests
+      # would no longer run against the OkHttp players actually use.
+      - dependency-name: "com.squareup.okhttp3:mockwebserver"
+
       # Gradle 9 refuses to run on a JVM older than 17, but the Plugin Hub
       # builds this plugin on Java 11, so the wrapper has to stay on 8.x. The
       # 9.7.1 bump merged once and broke CI until it was reverted. Minor and

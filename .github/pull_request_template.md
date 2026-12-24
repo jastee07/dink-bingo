@@ -2,7 +2,17 @@
 
 <!-- What changed and why. Link the issue this closes, if there is one. -->
 
+## RuneLite and backend impact
+
+<!-- Describe any changes to game-event subscriptions, outbound destinations or fields,
+     the Dink handoff, and build dependencies. Identify dev/test-only dependencies.
+     For a release, link the compare from the current Hub pin to the candidate SHA.
+     If the Apps Script also changes, include tested plugin/backend versions and rollout order. -->
+
 ## Verification
+
+<!-- Record the commands you ran and their results. Link CI for the commit under review
+     and note any live checks that are pending. -->
 
 <!-- Check what applies. Mark a box N/A rather than deleting it, so reviewers
      can see the item was considered. AGENTS.md has the full expectations. -->

@@ -64,6 +64,10 @@ config. Total player-side effort is about a minute.
    when progress reaches `required_count`. Make corrections in `Items`, `Teams`, or `Claims`;
    do not type over the leaderboard formulas.
 
+9. **Check it** — run `validateEvent` from the Apps Script editor. It lists every problem it finds,
+   with the row and the fix, on a `Validation` tab. Fix them until it says `READY`. See
+   [Checking an event](backend/README.md#checking-an-event).
+
 When updating a sheet from the original one-item schema, run `upgradeGroupedTiles` once before
 deploying. It adds and backfills tile and threshold columns without deleting claims. Existing
 rows become 1-of-1 tiles and existing claim rows become completed contributions. The threshold
@@ -71,9 +75,10 @@ API is a coordinated cutover: do this between events or during a maintenance win
 the script and update every player to the threshold-capable plugin build.
 Use `refreshLeaderboard` for later formula-only updates.
 
-Keep the editable spreadsheet organizer-only. The `Config` tab contains the participant token,
-organizer-only admin token, and optional backend webhook. Hiding the tab is cosmetic and does
+Keep the editable spreadsheet organizer-only. The `Config` tab contains the participant token
+and the organizer-only admin token. Hiding the tab is cosmetic and does
 not make those values safe from people who can view or edit the Sheet.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 ### 2. Deploy
 
@@ -98,7 +103,8 @@ event's worth of confusion.
 ### 4. Hand out
 
 Send participants exactly two things: the **`/exec` URL** and the **`token`** from `Config`.
-Keep `admin_token`, the Sheet URL, and any backend webhook to yourself.
+Keep `admin_token` and the editable Sheet URL to yourself.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 ### During the event
 
@@ -111,6 +117,12 @@ Keep `admin_token`, the Sheet URL, and any backend webhook to yourself.
 - `Audit` logs claim and unclaim attempts including rejects, using an allowlist that excludes
   event tokens, admin tokens, and webhook URLs. This is where you look when someone says
   "it didn't count".
+- **A `Claims` row without a matching Dink screenshot is not proof of a drop.** Anyone with the
+  event token can send a claim for any rostered RSN, and the backend cannot check that the loot
+  happened. If prizes or rankings matter, match each row to its Discord post and ask the player
+  about any row that has none. A post can also be missing for innocent reasons, such as a
+  misconfigured Dink or a client that closed too early. See
+  [what a claim proves](README.md#what-a-claim-proves).
 - To remove one credited item and reduce progress:
   ```bash
   curl -sL -X POST "$URL" -H 'Content-Type: application/json' \
@@ -125,6 +137,14 @@ Keep `admin_token`, the Sheet URL, and any backend webhook to yourself.
   Refresh button). Removing one item from a completed tile also removes its points until the
   threshold is reached again.
 
+### Reusing the sheet for another event
+
+Run `startNewEvent` from the Apps Script editor. It archives `Claims`, `Attempts`, and `Audit` to
+dated tabs, clears the live ones, replaces both tokens, and blanks the event dates. Every player is
+disconnected until you send them the new `token`; the `/exec` URL does not change. Read
+[Starting a new event](backend/README.md#starting-a-new-event) first, especially if you want to keep
+the final leaderboard.
+
 ---
 
 ## Player
@@ -132,19 +152,25 @@ Keep `admin_token`, the Sheet URL, and any backend webhook to yourself.
 1. Install **Dink** and **Bingo with Dink Notifications** from the Plugin Hub.
 2. In **Dink** → *External Plugin Requests* → enable **Enable External Plugin Notifications**,
    and make sure a Discord webhook is set.
-3. In **Bingo with Dink Notifications**, paste the **Backend URL** and **Event Token**.
+3. In **Bingo with Dink Notifications**, paste the **Backend URL** and **Event Token**. Setting
+   the URL asks you to confirm: your IP address, RSN, event token, and received items are sent
+   to that server, which is not run by RuneLite.
 4. Confirm the **Loot Tracker** plugin is enabled (it is by default). See below — this matters
    more than it looks.
-5. Optionally press **Test Dink** at the bottom of the sidebar and confirm the prompt. This is
+5. Press **System check** at the bottom of the sidebar. It checks every link in the chain at
+   once — backend, token, your name on the `Teams` tab, whether the event is open, and whether
+   Dink and Loot Tracker are running — and names a fix for anything that is wrong. See
+   *Checking the whole setup* below.
+6. Optionally press **Test Dink** at the bottom of the sidebar and confirm the prompt. This is
    the only way to check Dink delivery before a real drop — see *Verifying Dink before the
    event* below.
-6. Open the bingo icon in the sidebar. If you see your team name and the tile list, you're done.
+7. Open the bingo icon in the sidebar. If you see your team name and the tile list, you're done.
    Long tile lists scroll below the fixed team summary and Refresh button. "Not on a team"
    means your RSN isn't on the organizer's `Teams` tab. Set **Board View** to **Possible Items**
    to expand unfinished tiles into every item option your team can still contribute. Completed
    tiles, and items that already counted, stay visible struck through in both views until you
    enable **Hide Completed Tiles**.
-7. On a large board, open the **Filters** strip under the team summary to search by tile or
+8. On a large board, open the **Filters** strip under the team summary to search by tile or
    item name, show only open, in-progress, or completed tiles, sort by name, points, progress,
    or completion, or leave only what can still be claimed. **Clear filters** puts it all back.
    These controls change the rows on screen and nothing else: a tile filtered out of the list
@@ -153,6 +179,40 @@ Keep `admin_token`, the Sheet URL, and any backend webhook to yourself.
 
 Nothing else is needed. You don't pick your team, you don't enter item ids, and you don't have
 to remember to do anything when a drop lands.
+
+### Checking the whole setup
+
+Start here when something is not working. A bingo setup is spread across RuneLite, this plugin,
+Dink, the Apps Script deployment, and the organizer's sheet, and a board that loads only proves
+one link in that chain.
+
+**System check** at the bottom of the sidebar replaces the board with a readiness report:
+
+| Row | Ready means | Common failure |
+| --- | --- | --- |
+| Backend URL | Set, parses, and uses HTTPS | Blank, mistyped, or an `http://` link |
+| Backend | The round trip works | No response at all — this one really is network or URL |
+| Event token | The backend accepted it | The organizer rotated `token` on the `Config` tab |
+| Backend version | The deployment understands this client | The Apps Script is on an old copy of `Code.gs` and needs re-deploying |
+| RuneScape name | The name the backend is asked about | Not logged in yet |
+| Team | Resolved from the `Teams` tab | Your name is missing from it, or spelled differently |
+| Event | Open | Closed, so no drop will be claimed |
+| Board | Loaded and live | On screen but no longer refreshing |
+| Claim detection | Drops are being submitted | Suspended after the backend refused a refresh (a busy backend does not suspend it) |
+| Dink | Installed and switched on | Missing or off — tiles still count, but nothing is announced |
+| Webhook override | Not set, or a valid HTTPS webhook | Set, but nothing in it is HTTPS, so Dink's own channel is used |
+| Loot Tracker | Installed and switched on | Off, so chest and casket drops are not seen at all |
+
+Every warning and problem carries a one-line fix, and the headline sits on the button itself, so
+`System check — 1 problem` is visible without opening it. A check that could not run reads as
+*not checked*, never as one that passed.
+
+It reads your setup and nothing else: no tile is claimed, no `Claims` or `Audit` row is written,
+and the only request it makes is the same board fetch **Refresh** makes. The configured Backend
+URL and Event Token are never shown, so the report is safe to screenshot into a clan chat.
+
+A ready Dink row is still not proof of Discord delivery — nothing acknowledges a Dink message.
+That is what **Test Dink** is for.
 
 ### Verifying Dink before the event
 
@@ -177,7 +237,9 @@ labelled a test:
 The chat line stops at *handed to Dink* on purpose. **Seeing the message in Discord is the
 verification** — nothing else confirms delivery. Be logged in if you want to check the
 screenshot, and point the override at a throwaway channel if you would rather not post in the
-event's own.
+event's own. If the override is not a valid HTTPS URL, the line under the button says it was
+not used: the test still goes out, on Dink's own webhook. An empty override leaves that choice
+to Dink, and the line does not mention it.
 
 ---
 
@@ -240,8 +302,12 @@ Grimy guam, say), kill something that drops it, and watch the tile close.
 
 ## Troubleshooting
 
+Press **System check** at the bottom of the sidebar first: it names the failing link and the fix
+for it, which is faster than matching a symptom below. The table stays as the reference.
+
 | Symptom | Cause |
 | --- | --- |
+| **System check** shows a problem | Each row carries its own fix. Work down from the top — the first failing row is the one to fix, since the rows below it are checking things that depend on it. |
 | Panel says "Not configured" | Backend URL is blank. No network calls are made until it's set. |
 | Panel says "Not on a team" | RSN missing from the `Teams` tab. |
 | Panel says "Backend error: Teams row N ..." | That `Teams` row has an `rsn` with no `team`, or a `team` with no `rsn`. Fill it in or clear it. |
@@ -261,6 +327,7 @@ Grimy guam, say), kill something that drops it, and watch the tile close.
 | Chat says "your event token was rejected" | The plugin's **Event Token** does not match `token` on the `Config` tab. The drop was not recorded; ask the organizer to reclaim it once the token is fixed. |
 | Chat says "the backend stayed busy" | Every retry hit the script lock. Rare outside a heavy drop burst; tell the organizer if it repeats. |
 | Chat says "that claim id was already used" | One claim id was reused for a different drop. The backend refuses to replay another player's outcome. Harmless once; report it if it repeats. |
+| Chat says "missing a player name or item id" | The claim had no RSN, or the item id was not a number, so nothing was recorded. This is not an out-of-date deployment. Log in, wait for the world to finish loading, and get the drop again. |
 | Chat says "couldn't reach the backend" | No response arrived at all, so nothing was recorded. The same item is submitted again if you get another. |
 | Panel says "Backend error: Claims row N ..." | A `Claims` row credits a tile or item that `Items` no longer lists, usually a manual edit or a mid-event rename. The `Leaderboard` tab's **Claims integrity** cell shows the same thing. Restore the tile/option in `Items`, or remove the row with admin unclaim. Board loads and claims both fail until it is fixed. |
 
@@ -270,3 +337,7 @@ Before the event, optionally enable **Show Verification Overlay** in Bingo with 
 organizer-provided **Bingo Verification Code**. The overlay stays visible until disabled and
 shows the player's current local date, time, time zone, and event code. Update the code for
 each bingo; a blank code is visibly labeled `Not configured`.
+
+The code is a coordination aid and is not tamper-proof. Each player types it into their own
+settings, and the time comes from their own computer. A code supplied by the backend is tracked in
+[#50](https://github.com/jastee07/dink-bingo/issues/50).
