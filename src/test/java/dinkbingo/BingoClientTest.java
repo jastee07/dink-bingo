@@ -22,6 +22,7 @@ import org.mockito.MockitoAnnotations;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -223,6 +224,35 @@ class BingoClientTest {
         assertEquals("board", body.get("action").getAsString());
         assertEquals("secret-token", body.get("token").getAsString());
         assertEquals("Jake", body.get("rsn").getAsString());
+    }
+
+    @Test
+    void parsesRecentActivityInTheOrderItArrives() throws Exception {
+        server.enqueue(json("{\"status\":\"ok\",\"team\":\"Team One\",\"eventOpen\":true,\"tiles\":[]," +
+            "\"activity\":[" +
+            "{\"itemId\":26809,\"itemName\":\"Blue dye\",\"tileName\":\"Any two dyes\",\"claimedBy\":\"Jake\"," +
+            "\"claimedAt\":\"2026-01-10T15:00:00.000Z\",\"progress\":2,\"required\":2,\"completed\":true}," +
+            "{\"itemId\":26807,\"itemName\":\"Green dye\",\"tileName\":\"Any two dyes\",\"claimedBy\":\"Sam\"," +
+            "\"claimedAt\":null,\"progress\":1,\"required\":2,\"completed\":false}]}"));
+
+        BingoBoard board = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS).getBoard();
+
+        assertEquals(Arrays.asList(
+            new TeamActivity(26809, "Blue dye", "Any two dyes", "Jake",
+                "2026-01-10T15:00:00.000Z", 2, 2, true),
+            new TeamActivity(26807, "Green dye", "Any two dyes", "Sam", null, 1, 2, false)),
+            board.getActivity());
+    }
+
+    /** An older backend is not the same as a team that has done nothing. */
+    @Test
+    void aBackendThatSendsNoTeamViewsStillLoadsTheBoard() throws Exception {
+        server.enqueue(json("{\"status\":\"ok\",\"team\":\"Team One\",\"eventOpen\":true,\"tiles\":[]}"));
+
+        BoardResult result = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS);
+
+        assertTrue(result.isSuccess());
+        assertNull(result.getBoard().getActivity());
     }
 
     @Test

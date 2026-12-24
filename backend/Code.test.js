@@ -1885,6 +1885,7 @@ function organizerWorld(tabs) {
       getLastRow: lastRow,
       getLastColumn: lastColumn,
       getMaxRows: () => maxRows,
+      deleteRow(rowNumber) { cells.splice(rowNumber - 1, 1); },
       insertRowsAfter(_, count) { maxRows += count; },
       getMaxColumns: () => 100,
       appendRow(row) {
@@ -2308,5 +2309,64 @@ const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("fu
   assert.strictEqual(world.snapshot(), before);
   assert.strictEqual(world.prompts, 0);
 });
+
+// ---------------------------------------------------------------------------
+// Recent team activity in the board response (#44)
+// ---------------------------------------------------------------------------
+
+const boardFor = (world, rsn) => output(world.context.doPost({ postData: { contents:
+  JSON.stringify({ action: "board", token: PLAYER_TOKEN, rsn, team: "Team Two" }) } }));
+
+const activityWorld = worldWith(t => {
+  t.Claims.push(
+    ["Team Two", "whip", "Whip", 4151, "Abyssal whip", "Alex", claimedOn, "claim-d", "", 1, true],
+    ["Team One", "dye", "Old tile name", 26809, "Old blue dye", "Jake", claimedOn, "claim-e",
+      "Secret source", 2, true]);
+});
+const activityBefore = activityWorld.snapshot();
+const teamOneActivity = boardFor(activityWorld, "Jake").activity;
+// Also the exact field list: no claim id, source, or row number.
+assert.deepStrictEqual(teamOneActivity, [
+  { itemId: 26809, itemName: "Old blue dye", tileName: "Any two dyes", claimedBy: "Jake",
+    claimedAt: claimedOn.toISOString(), progress: 2, required: 2, completed: true },
+  { itemId: 26807, itemName: "Green dye", tileName: "Any two dyes", claimedBy: "Sam",
+    claimedAt: claimedOn.toISOString(), progress: 1, required: 2, completed: false },
+  { itemId: 4151, itemName: "Abyssal whip", tileName: "Whip", claimedBy: "Jake",
+    claimedAt: claimedOn.toISOString(), progress: 1, required: 1, completed: true }
+], "newest row first, and rows with equal timestamps stay in a fixed order");
+assert.deepStrictEqual(boardFor(activityWorld, "Alex").activity.map(entry => entry.claimedBy),
+  ["Alex"], "a team sees only its own contributions, whatever team the request names");
+assert.deepStrictEqual(boardFor(activityWorld, "Nobody").activity, []);
+assert.strictEqual(activityWorld.snapshot(), activityBefore, "a board request writes nothing");
+
+const wholeResponse = JSON.stringify(boardFor(activityWorld, "Jake"));
+["claim-", "Secret source", PLAYER_TOKEN, ADMIN_TOKEN, "raw_payload"].forEach(secret => {
+  assert(!wholeResponse.includes(secret), secret + " must not be returned");
+});
+
+// An unclaim renumbers what is left, even though the stored progress_after still says 2.
+output(activityWorld.context.handleUnclaim({
+  admin_token: ADMIN_TOKEN, team: "Team One", tile_id: "dye", item_id: 26807
+}));
+const afterUnclaim = boardFor(activityWorld, "Jake");
+assert.deepStrictEqual(
+  afterUnclaim.activity.map(entry => [entry.itemId, entry.progress, entry.completed]),
+  [[26809, 1, false], [4151, 1, true]]);
+assert.strictEqual(afterUnclaim.tiles.find(tile => tile.id === "dye").claimed, false);
+
+const busyWorld = worldWith(t => {
+  t.Claims.splice(1);
+  for (let i = 1; i <= 40; i++) {
+    t.Items.push(["t" + i, "Tile " + i, i, "x".repeat(500), 1, 1, ""]);
+    t.Claims.push(["Team One", "t" + i, "", i, i === 40 ? "" : "Item " + i, "Jake", "",
+      "bulk-" + i, "", 1, true]);
+  }
+});
+const busyActivity = boardFor(busyWorld, "Jake").activity;
+assert.deepStrictEqual(busyActivity.map(entry => entry.itemId),
+  Array.from({ length: 15 }, (_, i) => 40 - i), "only the newest 15 are returned");
+assert.strictEqual(busyActivity[0].itemName, "x".repeat(100),
+  "a blank recorded name falls back to Items, and long text is cut");
+assert.strictEqual(busyActivity[0].claimedAt, null, "a missing time is reported as missing");
 
 console.log("Apps Script grouped-tile and security tests passed");

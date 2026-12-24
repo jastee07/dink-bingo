@@ -149,6 +149,31 @@ event, and clears them.
 When filters hide everything, the sidebar says so rather than showing an empty list, and the
 strip reads `Filters — on` even while it is folded away.
 
+### Recent activity
+
+The **Activity** tab above the team summary lists your team's 15 newest contributions, newest
+first. It comes with the ordinary board refresh, so it is exactly as current as the tiles.
+
+Each row shows:
+
+- the item, with its icon
+- the tile it counted toward, as `Toward` for progress or `Completed` for the item that finished it
+- the player credited
+- when the sheet recorded it, in your own time zone
+- the tile's progress at that point, such as `1/2`
+
+An item the organizer has unclaimed disappears, and the remaining rows are renumbered to match the
+tile. The list never includes claim ids, loot sources, rejected claims, or anything from the
+`Audit` or `Config` tabs.
+
+The backend picks the team from the `Teams` tab, and a client cannot ask for another one. That is
+not a privacy boundary: the event token is shared, and a player name is not proof of identity, so
+treat this list as visible to everyone who has the token.
+
+If the tab says recent activity is unavailable, the event's backend is older than this feature and
+the organizer needs to [deploy the current `Code.gs`](backend/README.md#setup). Everything else
+keeps working.
+
 ### Testing the Dink handoff
 
 The plugin can load the board and claim tiles perfectly while Dink delivery is still broken —
@@ -278,7 +303,8 @@ The event token is a shared participant credential. Every player needs it; the `
 alone does not authorize board access or claims. It stops drive-by posts but not a determined
 participant. The mitigations are visibility and reversibility:
 
-- Board lookup sends the player's RSN and event token to the organizer's Apps Script.
+- Board lookup sends the player's RSN and event token to the organizer's Apps Script. It returns
+  the team's board and its [recent activity](#recent-activity).
 - Contributions additionally send item id/name, loot source, and a random claim id.
 - No RuneLite account hash is collected.
 - `Audit` stores only allowlisted operational fields; tokens and webhook URLs are redacted.

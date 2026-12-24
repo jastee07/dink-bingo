@@ -60,6 +60,11 @@ var CLAIM_CAP_WINDOW_MS = 10 * 60 * 1000;
 // Attempts at one admitted claim that are not counted again. The client makes at most four.
 var CLAIM_FREE_ATTEMPTS = 8;
 
+// Every board refresh carries the team's newest contributions, so the list and each piece of
+// display text in it are capped. The full history stays in Claims.
+var ACTIVITY_LIMIT = 15;
+var DISPLAY_TEXT_LIMIT = 100;
+
 // The client sends a UUID. Requiring a hyphen also keeps out names every object already has,
 // such as "constructor", which would look like a claim that was already recorded.
 var CLAIM_ID_PATTERN = /^(?=.*-)[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
@@ -153,8 +158,49 @@ function handleBoard(params) {
     remaining: team ? remaining : catalog.tiles.length,
     total: catalog.tiles.length,
     eventOpen: eventOpen(cfg),
-    tiles: out
+    tiles: out,
+    activity: team ? recentActivity(claims, catalog, team) : []
   });
+}
+
+/**
+ * One team's newest contributions, newest first.
+ *
+ * `team` must be the team resolved from Teams, never a value from the request.
+ *
+ * Order is Claims row order, because that is what decides which contribution completes a tile:
+ * claims append under the lock, so it is also the order the backend accepted them. Progress is
+ * counted from the rows that remain rather than read from progress_after, which still holds the
+ * original count after an unclaim and would disagree with the tile it describes.
+ *
+ * Fields are listed one by one so a claim id or source cannot be returned by accident.
+ */
+function recentActivity(claims, catalog, team) {
+  var out = [];
+  for (var i = claims.rows.length - 1; i >= 0 && out.length < ACTIVITY_LIMIT; i--) {
+    var contribution = claims.rows[i];
+    if (contribution.team !== team) continue;
+    var tile = catalog.byTileId[tileMapKey(contribution.tileId)];
+    var progress = getClaimState(claims, team, contribution.tileId)
+      .contributions.indexOf(contribution) + 1;
+    out.push({
+      itemId: contribution.itemId,
+      // The same names the board shows: the item as recorded, the tile as Items has it now.
+      itemName: displayText(contribution.itemName ||
+        findOption(tile, contribution.itemId).name),
+      tileName: displayText(tile.name),
+      claimedBy: displayText(contribution.rsn),
+      claimedAt: contribution.claimedAt,
+      progress: progress,
+      required: tile.required,
+      completed: progress === tile.required
+    });
+  }
+  return out;
+}
+
+function displayText(text) {
+  return String(text).slice(0, DISPLAY_TEXT_LIMIT);
 }
 
 // ---------------------------------------------------------------------------

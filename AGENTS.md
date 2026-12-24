@@ -38,6 +38,8 @@ with a reversible test tile separately when the change affects the Dink handoff.
   report. `SystemStatus` is an immutable snapshot of what the plugin already knows and
   `SystemCheck` turns it into rows; both are pure and free of Swing. Read-only by
   construction: `SystemStatus` carries no URL or token, so no row can put either on screen.
+- `PanelSection.java`, `TeamActivity.java`: the sidebar's tabs and the data behind them. Every tab
+  is drawn by the same render from the same board snapshot; none of them fetches anything.
 - `BoardFilter.java`, `BoardProgressFilter.java`, `BoardSort.java`: how the sidebar narrows and
   orders the rows. A view over the immutable board only; nothing here may affect claim
   eligibility or backend state.
@@ -147,6 +149,8 @@ authorization and a reversible test tile/team.
   outcome must not change between attempts: accepted contributions replay from `Claims`,
   terminal rejections from `Attempts`.
 - Keep Apps Script mutations under `LockService.getScriptLock()`.
+- Everything in the board response is readable by anyone with the event token. List returned fields
+  one by one, bound every list, and never return a claim id, source, or `Audit` or `Config` value.
 - Never store event tokens, admin tokens, webhook URLs, or account hashes in Claims, Attempts,
   or Audit.
 - Never call `UrlFetchApp` from the backend. Announcements belong to the client, which is the

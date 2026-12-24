@@ -3,6 +3,7 @@ package dinkbingo;
 import com.google.gson.Gson;
 import com.google.gson.JsonSyntaxException;
 import dinkbingo.BingoResponses.BoardItem;
+import dinkbingo.BingoResponses.BoardActivity;
 import dinkbingo.BingoResponses.BoardClaimedItem;
 import dinkbingo.BingoResponses.BoardRequest;
 import dinkbingo.BingoResponses.BoardResponse;
@@ -139,8 +140,24 @@ public class BingoClient {
                     tile.getClaimedBy(), tile.getClaimedAt(), claimedItem
                 ));
             }
-            return BoardResult.of(new BingoBoard(res.getTeam(), tiles, res.isEventOpen()));
+            return BoardResult.of(new BingoBoard(res.getTeam(), tiles, res.isEventOpen(),
+                activityOf(res)));
         });
+    }
+
+    /** Null, rather than empty, when the backend is too old to send any. */
+    private static List<TeamActivity> activityOf(BoardResponse res) {
+        if (res.getActivity() == null) {
+            return null;
+        }
+        List<TeamActivity> activity = new ArrayList<>(res.getActivity().size());
+        for (BoardActivity entry : res.getActivity()) {
+            activity.add(new TeamActivity(
+                entry.getItemId(), entry.getItemName(), entry.getTileName(),
+                entry.getClaimedBy(), entry.getClaimedAt(),
+                entry.getProgress(), entry.getRequired(), entry.isCompleted()));
+        }
+        return activity;
     }
 
     public CompletableFuture<ClaimResponse> submitClaim(ClaimRequest claim) {
