@@ -139,9 +139,23 @@ Keep `admin_token` and the editable Sheet URL to yourself.
   Refresh button). Removing one item from a completed tile also removes its points until the
   threshold is reached again.
 
+### After the event ends
+
+Drops from before `event_end` can still arrive for 24 hours, for example from a player whose
+connection was down. They count, and the standings can change until then. Each one is marked in the
+`late_drop_at` column of `Claims`, and `validateEvent` lists them.
+
+**Check every late claim before announcing a winner.** The drop time comes from the player's own
+computer and cannot be verified, and the screenshot was taken when the claim arrived. Ask the player
+for their own screenshot of the drop. To remove a claim, use the unclaim commands above.
+
+Set `late_claim_hours` in `Config` to change the period, or to `0` to accept nothing after the end. See
+[Late claims](backend/README.md#late-claims).
+
 ### Reusing the sheet for another event
 
-Run `startNewEvent` from the Apps Script editor. It archives `Claims`, `Attempts`, and `Audit` to
+Wait until the late claim period is over: a drop from the old event is never counted in the new one.
+Then run `startNewEvent` from the Apps Script editor. It archives `Claims`, `Attempts`, and `Audit` to
 dated tabs, clears the live ones, replaces both tokens and the event id, and blanks the event name,
 verification code, and dates. Every player is
 disconnected until you send them the new `token`; the `/exec` URL does not change. Read
@@ -246,6 +260,19 @@ to Dink, and the line does not mention it.
 
 ---
 
+### When the backend is down
+
+Nothing to do: the drop is saved, the sidebar says `1 claim awaiting sync`, and it is
+claimed when the backend answers, even if you restart RuneLite. Log in on the same character so it can
+be sent. A drop from before the event ended still counts if it arrives within the late claim period,
+24 hours unless the organizer changed it.
+
+Take your own screenshot of the drop when chat says it is not claimed yet. The one Dink posts later is
+taken when the claim goes through and may not show the drop. The post says so, and gives the original
+drop time.
+
+---
+
 ## What actually gets detected
 
 **Bingo with Dink Notifications does not read Dink's notifications.** It subscribes to RuneLite's own loot events
@@ -284,12 +311,15 @@ but it's worth a one-line check in your event announcement.
 - **Pets.** Pet drops are not loot events. A pet is only caught through the collection log
   path, which means it won't fire for a player who already has that pet logged. Put pets on
   the board only if you're willing to claim them by hand.
-- **Drops that land while the plugin can't reach the backend.** Claims retry with backoff, but
-  a client that closes mid-retry loses that attempt. The tile stays open — re-drop it or
-  claim it manually.
+- **Drops before a board has loaded.** The plugin only knows which items count once it has a board.
+  After that, a drop during an outage is saved and [claimed later](#when-the-backend-is-down), but
+  if RuneLite starts during the outage there is nothing to match drops against. The same is true
+  while the sidebar says "Not claiming drops".
 - **Guaranteed Discord delivery after a client crash.** The Sheet claim is atomic and
   authoritative. If RuneLite exits after the Sheet commits but before Dink receives the
-  request, the claim remains recorded but the screenshot announcement can be missing.
+  request, the claim remains recorded. The plugin asks again the next time you log in and announces
+  it then, with a screenshot from that moment. If you do not log in again before the organizer starts
+  a new event, the announcement is missing.
 
 ### On "some players will already have the log"
 
@@ -327,16 +357,17 @@ for it, which is faster than matching a symptom below. The table stays as the re
 | **Test Dink** button is greyed out | A test was sent in the last 30 seconds. |
 | Every claim fails silently | Deployment is not *Who has access: Anyone*. The client log names this explicitly. |
 | Contribution credited to the wrong team | Use item-level or whole-tile admin unclaim above, then fix the `Teams` tab. |
-| Chat says "your event token was rejected" | The plugin's **Event Token** does not match `token` on the `Config` tab. The drop was not recorded; ask the organizer to reclaim it once the token is fixed. |
-| Chat says "the backend stayed busy" | Every retry hit the script lock. Rare outside a heavy drop burst; tell the organizer if it repeats. |
-| Chat says "too many claims were sent under your name" | More than 30 new claims arrived for that player within 10 minutes. The drop was not recorded, so the organizer needs to add it. Normal play should not reach this, so check `Audit`: someone else may be using the event token. |
+| Chat says "Event token rejected" | The plugin's **Event Token** does not match `token` on the `Config` tab. The drop is saved and is claimed once the token is fixed. |
+| Chat says "Too many claims were sent" | More than 30 new claims arrived for that player within 10 minutes. The drop is saved and tried again after about 10 minutes. Normal play should not reach this, so check `Audit`: someone else may be using the event token. |
 | Chat says "could not use that claim id" | The backend refused the id's format. The plugin's own ids are always valid, so tell the organizer if it repeats. |
 | Chat says "that claim id was already used" | One claim id was reused for a different drop. The backend refuses to replay another player's outcome. Harmless once; report it if it repeats. |
 | Chat says "missing a player name or item id" | The claim had no RSN, or the item id was not a number, so nothing was recorded. This is not an out-of-date deployment. Log in, wait for the world to finish loading, and get the drop again. |
 | Chat says "that drop belongs to a different event" | The organizer started a new event after your board last loaded. The drop was not recorded. The board refreshes by itself. |
 | Panel or chat says "this plugin is too old" | The organizer's backend needs a newer version. Update the plugin, and tell the organizer about the drop so they can add it. |
 | Panel says "the event's backend is too old" | The organizer needs to update the Apps Script and deploy a new version. |
-| Chat says "couldn't reach the backend" | No response arrived at all, so nothing was recorded. The same item is submitted again if you get another. |
+| Sidebar says "awaiting sync", or chat says "is not claimed yet" | The drop is saved and will be retried. Open the line in the sidebar to see why it is waiting. See [When the backend is down](#when-the-backend-is-down). |
+| Sidebar says "saved for another event" | A saved claim belongs to a different event or character, so it is not sent here. Go back to that event's **Backend URL** and **Event Token**, log in on that character, or press **Discard**. |
+| Chat says "too many claims are waiting" | 25 claims are already saved, so this one was not. Tell the organizer. Discard old claims that no longer matter. |
 | Panel says "Backend error: Claims row N ..." | A `Claims` row credits a tile or item that `Items` no longer lists, usually a manual edit or a mid-event rename. The `Leaderboard` tab's **Claims integrity** cell shows the same thing. Restore the tile/option in `Items`, or remove the row with admin unclaim. Board loads and claims both fail until it is fixed. |
 
 ### Screenshot verification overlay

@@ -1,5 +1,6 @@
 package dinkbingo;
 
+import com.google.gson.Gson;
 import dinkbingo.BingoResponses.ClaimRequest;
 import dinkbingo.BingoResponses.ClaimResponse;
 import net.runelite.api.Client;
@@ -20,6 +21,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -51,6 +53,7 @@ class BingoDetectorTest {
     @Mock
     private Player localPlayer;
 
+    private PendingClaims pendingClaims;
     private BingoDetector detector;
 
     @BeforeEach
@@ -65,7 +68,8 @@ class BingoDetectorTest {
         when(itemManager.canonicalize(anyInt())).thenAnswer(inv -> inv.getArgument(0));
         when(bingoClient.submitClaim(any())).thenReturn(new CompletableFuture<>());
 
-        detector = new BingoDetector(client, itemManager, config, bingoClient);
+        pendingClaims = new PendingClaims(bingoClient, new FakeConfig().manager, new Gson());
+        detector = new BingoDetector(client, itemManager, config, bingoClient, pendingClaims);
         detector.setBoard(board(open(WHIP, "Abyssal whip"), open(SCROLL, "Dexterous prayer scroll")));
     }
 
@@ -208,18 +212,6 @@ class BingoDetectorTest {
         verify(bingoClient, times(1)).submitClaim(any());
     }
 
-    @Test
-    void allowsRetryAfterAnUnresolvedClaim() {
-        CompletableFuture<ClaimResponse> failed = new CompletableFuture<>();
-        when(bingoClient.submitClaim(any())).thenReturn(failed);
-
-        detector.onLoot(loot(WHIP, 1), "Abyssal demon");
-        failed.complete(null); // backend unreachable
-
-        detector.onLoot(loot(WHIP, 1), "Abyssal demon");
-        verify(bingoClient, times(2)).submitClaim(any());
-    }
-
     /**
      * A claim that never produced a usable response used to be entirely silent. The drop was
      * not recorded anywhere, so a rare one could be lost without the player noticing in time
@@ -227,10 +219,8 @@ class BingoDetectorTest {
      */
     @Test
     void reportsAClaimThatNeverResolved() {
-        List<String> unresolved = new ArrayList<>();
-        List<ClaimResponse> announced = new ArrayList<>();
-        detector.setClaimUnresolvedListener(unresolved::add);
-        detector.setClaimListener((response, source) -> announced.add(response));
+        List<ClaimOutcome> outcomes = new ArrayList<>();
+        detector.setClaimListener(outcomes::add);
 
         CompletableFuture<ClaimResponse> failed = new CompletableFuture<>();
         when(bingoClient.submitClaim(any())).thenReturn(failed);
@@ -238,16 +228,17 @@ class BingoDetectorTest {
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
         failed.complete(null); // retries exhausted, no usable response
 
-        assertEquals(Collections.singletonList("Abyssal whip"), unresolved,
-            "the player is told which drop was not claimed");
-        assertTrue(announced.isEmpty(),
-            "nothing reached the sheet, so there is nothing to announce");
+        assertUnresolved(outcomes);
+
+        // The queue has it, so another drop of the same item is not a second claim.
+        detector.onLoot(loot(WHIP, 1), "Abyssal demon");
+        verify(bingoClient, times(1)).submitClaim(any());
     }
 
     @Test
     void reportsAClaimThatFailedWithAnException() {
-        List<String> unresolved = new ArrayList<>();
-        detector.setClaimUnresolvedListener(unresolved::add);
+        List<ClaimOutcome> outcomes = new ArrayList<>();
+        detector.setClaimListener(outcomes::add);
 
         CompletableFuture<ClaimResponse> failed = new CompletableFuture<>();
         when(bingoClient.submitClaim(any())).thenReturn(failed);
@@ -255,23 +246,29 @@ class BingoDetectorTest {
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
         failed.completeExceptionally(new IllegalStateException("boom"));
 
-        assertEquals(Collections.singletonList("Abyssal whip"), unresolved);
+        assertUnresolved(outcomes);
     }
 
-    /**
-     * A resolved outcome, including a rejection, already reaches the player through the claim
-     * listener. Reporting it as unresolved as well would double up the chat line.
-     */
+    /** The player is told which drop was not claimed, and nothing says it was. */
+    private static void assertUnresolved(List<ClaimOutcome> outcomes) {
+        assertEquals(1, outcomes.size());
+        assertEquals("Abyssal whip", outcomes.get(0).getClaim().getItemName());
+        assertFalse(outcomes.get(0).isDecided());
+        assertTrue(outcomes.get(0).isHeld());
+    }
+
+    /** A rejection is an answer: reported once, and not retried. */
     @Test
     void doesNotReportAResolvedRejectionAsUnresolved() {
-        List<String> unresolved = new ArrayList<>();
-        detector.setClaimUnresolvedListener(unresolved::add);
+        List<ClaimOutcome> outcomes = new ArrayList<>();
+        detector.setClaimListener(outcomes::add);
         when(bingoClient.submitClaim(any())).thenReturn(
             CompletableFuture.completedFuture(response(BingoResponses.NOT_ON_TEAM)));
 
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
 
-        assertTrue(unresolved.isEmpty());
+        assertEquals(1, outcomes.size());
+        assertTrue(outcomes.get(0).isDecided());
     }
 
     /**
@@ -318,7 +315,7 @@ class BingoDetectorTest {
     }
 
     @Test
-    void allowsAnotherDropAfterARetryableBackendErrorExhaustsRetries() {
+    void anotherDropDoesNotAddASecondClaimWhileTheFirstIsQueued() {
         ClaimResponse retryable = response(BingoResponses.ERROR);
         retryable.setRetryable(true);
         when(bingoClient.submitClaim(any()))
@@ -326,7 +323,10 @@ class BingoDetectorTest {
 
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
+        verify(bingoClient, times(1)).submitClaim(any());
 
+        // Another item is a different claim.
+        detector.onLoot(loot(SCROLL, 1), "Abyssal demon");
         verify(bingoClient, times(2)).submitClaim(any());
     }
 
@@ -335,6 +335,8 @@ class BingoDetectorTest {
         when(bingoClient.submitClaim(any()))
             .thenReturn(CompletableFuture.completedFuture(response(BingoResponses.CLAIMED)),
                 new CompletableFuture<>());
+        // As the plugin does once it has announced the claim.
+        detector.setClaimListener(o -> pendingClaims.settle(o.getClaim().getClaimId()));
 
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
         detector.setBoard(board(open(WHIP, "Abyssal whip")));
@@ -404,7 +406,7 @@ class BingoDetectorTest {
         when(bingoClient.submitClaim(any())).thenReturn(CompletableFuture.completedFuture(expected));
 
         List<ClaimResponse> seen = new ArrayList<>();
-        detector.setClaimListener((res, source) -> seen.add(res));
+        detector.setClaimListener(outcome -> seen.add(outcome.getResponse()));
 
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
 
@@ -424,7 +426,7 @@ class BingoDetectorTest {
         when(bingoClient.submitClaim(any())).thenReturn(whipCall, scrollCall);
 
         List<String> sources = new ArrayList<>();
-        detector.setClaimListener((res, source) -> sources.add(source));
+        detector.setClaimListener(outcome -> sources.add(outcome.getClaim().getSource()));
 
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
         detector.onLoot(loot(SCROLL, 1), "Chambers of Xeric");
@@ -450,7 +452,7 @@ class BingoDetectorTest {
         CompletableFuture<ClaimResponse> oldClaim = new CompletableFuture<>();
         when(bingoClient.submitClaim(any())).thenReturn(oldClaim);
         List<ClaimResponse> seen = new ArrayList<>();
-        detector.setClaimListener((response, source) -> seen.add(response));
+        detector.setClaimListener(outcome -> seen.add(outcome.getResponse()));
 
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
         detector.reset();
@@ -469,6 +471,8 @@ class BingoDetectorTest {
             .thenReturn(CompletableFuture.completedFuture(response(BingoResponses.CLAIMED)));
 
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
+        assertEquals(1, pendingClaims.snapshot().size(), "the drop is queued instead of lost");
+        pendingClaims.discard(pendingClaims.snapshot().get(0).getClaim().getClaimId());
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
 
         verify(bingoClient, times(2)).submitClaim(any());
@@ -482,7 +486,10 @@ class BingoDetectorTest {
 
         detector.onLoot(loot(WHIP, 1), "Abyssal demon");
 
-        assertEquals("event-one-0123", captureClaim().getEventId());
+        ClaimRequest claim = captureClaim();
+        assertEquals("event-one-0123", claim.getEventId());
+        assertTrue(Math.abs(System.currentTimeMillis() - claim.getDroppedAt()) < 60_000,
+            "the detection time travels with the claim");
     }
 
     // ------------------------------------------------------------------

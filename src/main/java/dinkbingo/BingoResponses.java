@@ -103,12 +103,19 @@ public class BingoResponses {
         /** The event the drop was matched against; null when the backend does not name one. */
         @Nullable
         String eventId;
+        /**
+         * When the drop was detected, in epoch milliseconds by this computer's clock. The backend
+         * uses it only for a claim that arrives after the event ended.
+         */
+        long droppedAt;
     }
 
     @Data
     public static class ClaimResponse {
         String status;
         boolean replay;
+        /** Accepted after the event ended, for a drop from before it. */
+        boolean late;
         @Nullable
         String team;
         @Nullable

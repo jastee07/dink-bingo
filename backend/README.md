@@ -14,7 +14,8 @@ and the final `claimed` contribution.
    `token` and `admin_token`. Every `tile_id` column is formatted as plain text, so a tile id
    like `007` stays `007` instead of becoming `7` and no longer matching its `Items` row.
    Re-running `setupSheet` later is safe: it never rewrites a header row and never changes a
-   value that is already there. It only adds what is missing, such as a blank `event_id`.
+   value that is already there. It only adds what is missing: `Config` rows such as `event_id`, and
+   the `late_drop_at` column at the end of `Claims`.
 4. Fill in `Items` using
    `tile_id`, `tile_name`, `item_id`, `item_name`, `points`, `required_count`, `notes`.
    Each accepted item is a row. Alternatives share a tile id/name, points, and required count.
@@ -87,8 +88,8 @@ and the top of the tab say `READY` or `NOT READY`.
 | All | Tabs and columns are present and in order |
 | `Items` | Blank or malformed cells, repeated item ids, rows of one tile that disagree, more required items than options |
 | `Teams` | Repeated players, half-filled rows, team names that differ only in case or spacing |
-| `Claims` | Tiles, items, and teams that no longer exist, repeated contributions and claim ids |
-| `Config` | Missing, malformed, short, or shared tokens, a missing or unusable `event_id`, a token pasted into a row players can see, unreadable or reversed event dates, retired settings |
+| `Claims` | Tiles, items, and teams that no longer exist, repeated contributions and claim ids, late claims to review |
+| `Config` | Missing, malformed, short, or shared tokens, a missing or unusable `event_id`, a token pasted into a row players can see, unreadable or reversed event dates, an unusable `late_claim_hours`, retired settings |
 | `Leaderboard` | Missing or broken formulas |
 
 An **error** makes requests fail or gives wrong results. A **warning** does not stop the event but
@@ -102,7 +103,8 @@ confirmation opens in the spreadsheet; type `NEW EVENT` to continue.
 
 **Before you run it:** the `Leaderboard` is calculated from the live tabs, so it empties too. If you
 want to keep the final standings or the old board, use **File → Make a copy** first. Do not run it
-during an event: it disconnects every player.
+during an event: it disconnects every player. Wait until `late_claim_hours` have passed since
+`event_end`, because drops still on their way from the old event cannot be claimed afterwards.
 
 It then:
 
@@ -157,13 +159,36 @@ Both older pairings work, so you can deploy the script first and let players upd
 There is no end date for this. If a later change makes old plugins unsafe, raising
 `MIN_CLIENT_API_VERSION` in `Code.gs` ends it.
 
+## Late claims
+
+A claim that arrives after `event_end` still counts if the drop happened before it. This covers a
+player whose connection was down, or who closed the client before the claim went through. All of these
+must hold:
+
+- The claim names this event's `event_id`. A drop from another event is never accepted.
+- It arrives within `late_claim_hours` of `event_end`. The default is 24, and the maximum 168. `0`
+  turns late claims off.
+- The drop time the client reports is not before `event_start` or after `event_end`.
+
+Anything else gets `event_closed`, and the reason is in the `Audit` notes.
+
+**The drop time comes from the player's computer and proves nothing.** Anyone with the event token can
+send a false one, so a late claim needs a person to look at it. Every accepted one has the reported
+time in the `late_drop_at` column of `Claims`, `LATE CLAIM` in its `Audit` row, and a line in the
+`validateEvent` report. The Discord post is labelled too, but its screenshot was taken when the claim
+arrived. Ask the player for their own, and use `unclaim` for a row that should not count.
+
+While the event is open the reported time is ignored, so a wrong clock cannot cost anyone a drop. A
+`Claims` tab without the `late_drop_at` column refuses late claims with an error the client retries;
+run `setupSheet` to add it, and they arrive on the next try.
+
 ## Endpoints
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `?action=ping` | Liveness check, no auth |
 | `POST` | body `{action:"board", token, rsn, apiVersion?}` | The event id, name, verification code, and version, the caller's team, remaining count, and every tile with its claim state |
-| `POST` | body `{token, rsn, itemId, itemName, source, claimId, eventId?, apiVersion?}` | Attempt a claim |
+| `POST` | body `{token, rsn, itemId, itemName, source, claimId, eventId?, droppedAt?, apiVersion?}` | Attempt a claim. `droppedAt` is in epoch milliseconds |
 | `POST` | body `{action:"unclaim", admin_token, team, tile_id, item_id?}` | Admin undo for one contributed item, or the whole tile when `item_id` is omitted |
 
 Claim responses: `progress`, `claimed`, `duplicate`, `not_on_board`, `not_on_team`,
@@ -172,7 +197,8 @@ failures do not.
 
 The client uses `eventOpen` from each board refresh to avoid submitting drops outside the
 window. The backend checks the same window again while holding the claim lock immediately
-before any new `Claims` row is written, so a stale client cannot count an out-of-window drop.
+before any new `Claims` row is written, so a stale client cannot count an out-of-window drop. The
+one exception is a [late claim](#late-claims).
 Retries of a claim already committed inside the window may still return that original result
 after the end; they never create another claim.
 
@@ -223,9 +249,11 @@ A new drop of the same item gets a new claim id, so it is evaluated against curr
 normal. The ledger only ever pins a retry of the *same* operation.
 
 When the original HTTP response is lost after the Sheet committed the claim, that replay is
-the first successful response the client sees, so the running client sends one Dink request.
-If RuneLite exits during that ambiguity window, the Sheet still owns the claim but no system
-can prove whether Discord received the announcement; the Sheet remains the authoritative record.
+the first successful response the client sees, so the client sends one Dink request.
+If RuneLite exits during that ambiguity window, the client still has the claim saved, sends it again
+after the next login, and announces the replay. If the client crashed between announcing the claim and
+saving that it had, that is a second post for one `Claims` row; the Sheet remains the authoritative
+record.
 
 ## Smoke tests
 
@@ -309,8 +337,9 @@ For every existing sheet using the original one-item schema:
    `setupSheet` rather than by `upgradeGroupedTiles`. Only that combination left the tab's
    `tile_id` column unformatted, where a tile id with a leading zero is stored as a number.
    Re-running is safe and changes nothing else.
-5. Confirm `Config` has an `event_id`. Both functions above fill it in when it is missing and
-   never replace one. Without it everything still works, but claims are not tied to an event.
+5. Confirm `Config` has an `event_id` and `Claims` has a `late_drop_at` column. Both functions above
+   add them when they are missing and never replace a value. Without them everything still works, but
+   claims are not tied to an event and none are accepted after `event_end`.
 6. Run `scrubLegacySensitiveData` if the sheet received pre-security-hardening claims.
 7. Replace both `token` and `admin_token` if that security scrub was needed.
 8. Give participants only the current player token.
@@ -363,7 +392,7 @@ fail. Repair it one of two ways:
 
 The `Leaderboard` tab shows the same check in **Claims integrity** next to the team table, so
 you can spot the problem without reading an error response. Players see the reason in the
-sidebar, and the plugin keeps retrying, so a claim in flight during the repair still lands.
+sidebar, and the plugin keeps the claim and retries it, so a drop during the repair still lands.
 
 ## Trust model
 
@@ -432,14 +461,15 @@ to the Apps Script execution log.
   around the cap.
 - Retries of a claim that was let through are not counted again, up to 8 attempts, so a retry
   after a lost response still replays the original outcome.
+- The plugin keeps a refused claim and tries again in a later window. It saves at most 25 claims, so a
+  full queue fits in one window after an outage.
 - Malformed claims count, because each one is audited.
 - The counters live in the script cache and are approximate: simultaneous requests can slightly
   exceed the cap. If the cache is unavailable, claims go through.
 
 The cap limits damage; it does not prove who is calling. Anyone with the event token can send
 claims under another player's name and use up that player's allowance. If that happens, rotate
-`token` and redistribute it. A drop refused by the cap is not recorded, so add it by hand once you
-have checked the screenshot.
+`token` and redistribute it. A drop refused by the cap is not recorded until a retry gets through.
 
 To change the limit, edit `CLAIM_CAP` and `CLAIM_CAP_WINDOW_MS` at the top of `Code.gs` and
 redeploy.

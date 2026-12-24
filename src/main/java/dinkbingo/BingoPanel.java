@@ -43,7 +43,9 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
+import java.util.function.Supplier;
 
 /**
  * Side panel showing the team's board: which tiles are still open, and who took the rest.
@@ -112,6 +114,7 @@ public class BingoPanel extends PluginPanel {
     private final JButton refreshButton = new JButton("Refresh");
     private final JButton testButton = new JButton("Test Dink");
     private final JLabel testStatusLabel = new JLabel();
+    private final PendingClaimsView pendingClaimsView = new PendingClaimsView();
 
     /**
      * The readiness report, and the button that swaps it in for the board.
@@ -289,6 +292,7 @@ public class BingoPanel extends PluginPanel {
         buttons.add(testButton, BorderLayout.CENTER);
         footer.add(buttons, BorderLayout.NORTH);
         footer.add(testStatusLabel, BorderLayout.CENTER);
+        footer.add(pendingClaimsView, BorderLayout.SOUTH);
 
         itemsPanel.setLayout(new GridBagLayout());
         itemsPanel.setBackground(ColorScheme.DARK_GRAY_COLOR);
@@ -312,6 +316,20 @@ public class BingoPanel extends PluginPanel {
 
     public void setSystemCheckHandler(Runnable handler) {
         this.systemCheckHandler = handler;
+    }
+
+    public void setPendingClaimHandlers(Runnable retry, Consumer<String> discard) {
+        pendingClaimsView.setHandlers(retry, discard);
+    }
+
+    /**
+     * Redraw the claims that have no answer yet. Safe to call from any thread.
+     * <p>
+     * Takes the source rather than a list, and reads it when it draws, so two updates that arrive
+     * out of order both show the latest state.
+     */
+    public void renderPendingClaims(Supplier<List<PendingClaims.Item>> items) {
+        SwingUtilities.invokeLater(() -> pendingClaimsView.show(items.get()));
     }
 
     /**
@@ -1373,7 +1391,7 @@ public class BingoPanel extends PluginPanel {
      * means rendering as HTML, so the text is escaped here rather than at each call site --
      * most of these strings come from the organizer's sheet or the backend.
      */
-    private static JLabel wrappingLabel(String text, Color foreground) {
+    static JLabel wrappingLabel(String text, Color foreground) {
         return smallLabel("<html><body style='width:100%'>" + escape(text) + "</body></html>",
             foreground);
     }

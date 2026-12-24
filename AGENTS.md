@@ -18,6 +18,7 @@ the normal Dink configuration and capture behavior.
 | --- | --- | --- |
 | Slow backend stalls other work | [BingoClient](src/main/java/dinkbingo/BingoClient.java) | `./gradlew test --tests 'dinkbingo.BingoClientTest.doesNotHoldTheSharedSchedulerThreadWhileARequestIsInFlight'` |
 | Stale board or response after logout | [BingoPlugin](src/main/java/dinkbingo/BingoPlugin.java) | `./gradlew test --tests 'dinkbingo.BingoPluginLifecycleTest'` |
+| Queued claim is lost, sent twice, or never retried | [PendingClaims](src/main/java/dinkbingo/PendingClaims.java) | `./gradlew test --tests 'dinkbingo.PendingClaimsTest'` |
 | Eligible drop never claims or is deduplicated incorrectly | [BingoDetector](src/main/java/dinkbingo/BingoDetector.java) | `./gradlew test --tests 'dinkbingo.BingoDetectorTest'` |
 | Missing or incorrect Dink announcement | [BingoAnnouncer](src/main/java/dinkbingo/BingoAnnouncer.java) | `./gradlew test --tests 'dinkbingo.BingoAnnouncerTest'` |
 | Wrong contribution, replay, or unclaim result in the Sheet | [Apps Script](backend/Code.gs) | `node backend/Code.test.js` |
@@ -31,6 +32,8 @@ with a reversible test tile separately when the change affects the Dink handoff.
 - `src/main/java/dinkbingo/BingoPlugin.java`: RuneLite subscriptions and lifecycle wiring.
 - `BingoDetector.java`: canonicalization, board matching, and in-flight/resolved dedupe.
 - `BingoClient.java`: Apps Script board/claim HTTP client and retry behavior.
+- `PendingClaims.java`, `PendingClaim.java`, `ClaimOutcome.java`: the saved queue every claim goes
+  through until the backend decides it. `PendingClaimsView.java` lists it in the sidebar.
 - `BingoAnnouncer.java`: Dink external-plugin payload; this is the screenshot/Discord boundary.
 - `BingoPanel.java`: sidebar board, refresh control, the local search/filter/sort strip, and
   the readiness report view.
@@ -153,6 +156,14 @@ authorization and a reversible test tile/team.
   without the credential check in `eventIdOf` or `publicConfigText`.
 - An older client must keep working with a newer backend, and the reverse. New fields are optional
   on both sides; ending support for a version is `MIN_CLIENT_API_VERSION`, not a missing field.
+- Every claim is saved before its first request and leaves the queue only when the plugin has
+  announced or reported a decision, or the player discards it. A saved claim never holds a token,
+  the backend URL, or text the backend chose.
+- A queued claim is sent only for the player who got the drop, only after a board for the same
+  `event_id` has loaded. A claim with no event id is never saved.
+- After `event_end`, a claim is accepted only for this event, within `late_claim_hours`, with a
+  reported drop time inside the window. The time comes from the player's computer, so the row must
+  stay marked in `late_drop_at`. While the event is open the reported time is not used.
 - Keep Apps Script mutations under `LockService.getScriptLock()`.
 - Never store event tokens, admin tokens, webhook URLs, or account hashes in Claims, Attempts,
   or Audit.

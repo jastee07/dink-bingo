@@ -133,6 +133,7 @@ class BingoErrorsTest {
         assertTrue(message.contains("Twisted bow"));
         assertTrue(message.contains("not claimed"));
         assertTrue(message.contains("again"), "the retry behaviour must be stated: " + message);
+        assertTrue(message.contains("organizer"), "nothing else will recover it: " + message);
 
         assertTrue(BingoErrors.describeUnresolvedClaim(null).contains("that drop"));
         assertTrue(BingoErrors.describeUnresolvedClaim("  ").contains("that drop"));
@@ -144,7 +145,27 @@ class BingoErrorsTest {
         // same treatment rather than being trusted because it is not the error field.
         String message = BingoErrors.describeUnresolvedClaim("<html>" + repeat("y", 500));
         assertFalse(message.startsWith("<html"));
-        assertTrue(message.length() < 200);
+        assertTrue(message.length() < 280);
+    }
+
+    /** A queued claim is neither claimed nor lost, and the line has to say both. */
+    @Test
+    void aHeldClaimSaysItIsSavedAndWhy() {
+        for (String code : new String[] {null, "lock_timeout", "rate_limited", "bad_token",
+            BingoErrors.OTHER}) {
+            String message = BingoErrors.describeHeldClaim("Twisted bow", code);
+            assertTrue(message.startsWith("Bingo: Twisted bow is not claimed yet."), message);
+            assertTrue(message.contains("saved and will be retried"), message);
+            assertFalse(message.contains("nothing was claimed"), message);
+            assertFalse(message.contains("press Refresh"), message);
+        }
+    }
+
+    @Test
+    void onlyKnownCodesAreKept() {
+        assertEquals("bad_token", BingoErrors.code(" bad_token "));
+        assertEquals(BingoErrors.OTHER, BingoErrors.code("Error: token abc"));
+        assertEquals(BingoErrors.OTHER, BingoErrors.code(null));
     }
 
     private static String repeat(String s, int times) {

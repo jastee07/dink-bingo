@@ -97,7 +97,7 @@ public class BingoClient {
             .post(RequestBody.create(JSON, gson.toJson(boardRequest)))
             .build();
 
-        return executeWithRetry(request, BoardResponse.class).thenApply(res -> {
+        return executeWithRetry(request, BoardResponse.class, 1).thenApply(res -> {
             if (res == null) {
                 log.debug("Board fetch returned nothing usable");
                 return BoardResult.unreachable();
@@ -153,6 +153,15 @@ public class BingoClient {
     }
 
     public CompletableFuture<ClaimResponse> submitClaim(ClaimRequest claim) {
+        return submitClaim(claim, 1);
+    }
+
+    /** One request with no retries, for a caller that does its own over a longer time. */
+    public CompletableFuture<ClaimResponse> submitClaimOnce(ClaimRequest claim) {
+        return submitClaim(claim, MAX_ATTEMPTS);
+    }
+
+    private CompletableFuture<ClaimResponse> submitClaim(ClaimRequest claim, int firstAttempt) {
         HttpUrl url = parseUrl();
         if (url == null) {
             return CompletableFuture.completedFuture(null);
@@ -164,7 +173,7 @@ public class BingoClient {
             .post(RequestBody.create(JSON, gson.toJson(claim)))
             .build();
 
-        return executeWithRetry(request, ClaimResponse.class);
+        return executeWithRetry(request, ClaimResponse.class, firstAttempt);
     }
 
     // ------------------------------------------------------------------
@@ -216,9 +225,11 @@ public class BingoClient {
             || "::1".equals(host);
     }
 
-    private <T> CompletableFuture<T> executeWithRetry(Request request, Class<T> type) {
+    private <T> CompletableFuture<T> executeWithRetry(
+        Request request, Class<T> type, int firstAttempt
+    ) {
         Exchange<T> exchange = new Exchange<>(request, type);
-        send(exchange, 1);
+        send(exchange, firstAttempt);
         return exchange.future;
     }
 
@@ -326,7 +337,7 @@ public class BingoClient {
         if (attemptNumber < MAX_ATTEMPTS) {
             retry(exchange, attemptNumber, e.toString());
         } else {
-            log.warn("Bingo backend unreachable after {} attempts", MAX_ATTEMPTS, e);
+            log.warn("Bingo backend unreachable", e);
             exchange.giveUp();
         }
     }

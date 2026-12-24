@@ -391,6 +391,18 @@ class BingoClientTest {
         );
     }
 
+    /** The queue spaces its own retries out, and each request can count against the claim cap. */
+    @Test
+    void aSingleSubmissionIsNotRetried() throws Exception {
+        server.enqueue(new MockResponse().setResponseCode(503));
+        server.enqueue(json("{\"status\":\"error\",\"error\":\"lock_timeout\",\"retryable\":true}"));
+
+        assertNull(client.submitClaimOnce(claim()).get(5, TimeUnit.SECONDS));
+        assertEquals("lock_timeout",
+            client.submitClaimOnce(claim()).get(5, TimeUnit.SECONDS).getError());
+        assertEquals(2, server.getRequestCount());
+    }
+
     @Test
     void doesNotRetryClientErrors() throws Exception {
         server.enqueue(new MockResponse().setResponseCode(404));

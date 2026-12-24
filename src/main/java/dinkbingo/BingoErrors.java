@@ -2,6 +2,9 @@ package dinkbingo;
 
 import org.jetbrains.annotations.Nullable;
 
+import java.util.EnumSet;
+import java.util.Set;
+
 /**
  * The one place a backend {@code error} value is turned into words for a player.
  * <p>
@@ -38,6 +41,9 @@ final class BingoErrors {
 
     /** The backend is older than this plugin works with. Only ever decided by this client. */
     static final String BACKEND_OUTDATED = "backend_outdated";
+
+    /** Any backend reason this client does not recognize. */
+    static final String OTHER = "other";
 
     private enum Reason {
         BAD_TOKEN(
@@ -109,6 +115,10 @@ final class BingoErrors {
         POST_REQUIRED("post_required", REQUEST_BOARD, REQUEST_CLAIM, true),
         UNKNOWN_ACTION("unknown_action", REQUEST_BOARD, REQUEST_CLAIM, true);
 
+        /** Refusals of the claim itself, which sending it again cannot change. */
+        private static final Set<Reason> FINAL = EnumSet.of(
+            CLAIM_ID_CONFLICT, BAD_CLAIM_ID, EVENT_CHANGED, BAD_REQUEST);
+
         private final String code;
         private final String board;
         private final String claim;
@@ -157,12 +167,56 @@ final class BingoErrors {
             : "the backend refused the claim: " + summarize(error));
     }
 
-    /** No usable response ever arrived, so there is no backend reason to report. */
+    /** No usable response ever arrived, and the claim could not be kept for later either. */
     static String describeUnresolvedClaim(@Nullable String itemName) {
-        String item = itemName == null || itemName.trim().isEmpty()
-            ? "that drop" : summarize(itemName);
-        return "Bingo: couldn't reach the backend, so " + item
-            + " was not claimed. It will be tried again if you get it again.";
+        return "Bingo: couldn't reach the backend, so " + itemOrDrop(itemName)
+            + " was not claimed, and too many claims are waiting to save it. Tell the organizer. "
+            + "It will be tried again if you get it again.";
+    }
+
+    /** The claim has no decision yet and is queued. {@code code} is null if nothing answered. */
+    static String describeHeldClaim(@Nullable String itemName, @Nullable String code) {
+        return "Bingo: " + itemOrDrop(itemName) + " is not claimed yet. "
+            + describePendingReason(code) + " The claim is saved and will be retried.";
+    }
+
+    /** Why a queued claim is still waiting, as one sentence. */
+    static String describePendingReason(@Nullable String code) {
+        if (code == null) {
+            return "The backend could not be reached.";
+        }
+        Reason reason = lookup(code);
+        if (reason == Reason.LOCK_TIMEOUT) {
+            return "The backend is busy.";
+        }
+        if (reason == Reason.RATE_LIMITED) {
+            return "Too many claims were sent, so this one waits a few minutes.";
+        }
+        return reason != null ? reason.board
+            : "The backend reported an error. Tell the organizer if this lasts.";
+    }
+
+    private static String itemOrDrop(@Nullable String itemName) {
+        return itemName == null || itemName.trim().isEmpty() ? "that drop" : summarize(itemName);
+    }
+
+    /**
+     * A backend reason reduced to a known code, so nothing a backend chose to say is stored.
+     * Anything unrecognized becomes {@link #OTHER}.
+     */
+    static String code(@Nullable String backendError) {
+        Reason reason = lookup(normalize(backendError));
+        return reason != null ? reason.code : OTHER;
+    }
+
+    /** Whether the backend refused the claim for good, rather than failing to handle it now. */
+    static boolean isFinalClaimError(@Nullable String backendError) {
+        Reason reason = lookup(normalize(backendError));
+        return reason != null && Reason.FINAL.contains(reason);
+    }
+
+    static boolean isRateLimited(@Nullable String backendError) {
+        return lookup(normalize(backendError)) == Reason.RATE_LIMITED;
     }
 
     /**

@@ -15,7 +15,7 @@ const sheets = {
   ],
   Claims: [
     ["team", "tile_id", "tile_name", "item_id", "item_name", "rsn", "claimed_at",
-      "claim_id", "source", "progress_after", "completed_tile"]
+      "claim_id", "source", "progress_after", "completed_tile", "late_drop_at"]
   ],
   Audit: [
     ["ts", "rsn", "item_id", "result", "notes", "raw_payload", "tile_id"]
@@ -2034,7 +2034,7 @@ function eventTabs() {
     ],
     Teams: [["rsn", "team"], ["Jake", "Team One"], ["Sam", "Team One"], ["Alex", "Team Two"]],
     Claims: [
-      sheets.Claims[0].slice(),
+      Array.from(context.SHEET_HEADERS.Claims),
       ["Team One", "whip", "Whip", 4151, "Abyssal whip", "Jake", claimedOn, "claim-a", "'=x", 1, true],
       ["Team One", "dye", "Any two dyes", 26807, "Green dye", "Sam", claimedOn, "claim-b", "", 1, false]
     ],
@@ -2141,6 +2141,13 @@ assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no eve
     "WARNING", "Config", 7, "verification_code"],
   ["code read as a date", t => t.Config.push(["verification_code", claimedOn]),
     "WARNING", "Config", 7, "verification_code"],
+  ["unreadable late window", t => t.Config.push(["late_claim_hours", "a day"]),
+    "ERROR", "Config", 7, "late_claim_hours"],
+  ["oversized late window", t => t.Config.push(["late_claim_hours", 169]),
+    "ERROR", "Config", 7, "late_claim_hours"],
+  ["no late column", t => t.Claims[0].pop(), "WARNING", "Claims", 1, "late_drop_at"],
+  ["late claim to review", t => t.Claims[1].push(claimedOn),
+    "WARNING", "Claims", 2, "late_drop_at"],
   ["retired announce flag", t => t.Config.push(["announce_from_backend", true]),
     "WARNING", "Config", 7, "announce_from_backend"]
 ].forEach(([label, change, severity, sheetName, row, field]) => {
@@ -2382,7 +2389,10 @@ assert.strictEqual(strict.rows("Claims").length, 3);
 
 // The setup and upgrade helpers fill in what is missing and nothing else.
 ["setupSheet", "upgradeGroupedTiles"].forEach(helper => {
-  const old = worldWith(t => t.Config.pop());
+  const old = worldWith(t => {
+    t.Config.pop();
+    t.Claims[0].pop();
+  });
   // The workbook stub has no whole-column ranges, which only the formatting steps use.
   const items = old.tabs.get("Items"), claims = old.tabs.get("Claims");
   [items, claims].forEach(sh => {
@@ -2394,6 +2404,8 @@ assert.strictEqual(strict.rows("Claims").length, 3);
   const generated = old.config("event_id")[0];
   assert(old.context.EVENT_ID_PATTERN.test(generated), helper + " generates an id");
   assert.strictEqual(old.config("token")[0], PLAYER_TOKEN, helper + " leaves the token alone");
+  assert.deepStrictEqual(old.config("late_claim_hours"), [24]);
+  assert.strictEqual(old.rows("Claims")[0][11], "late_drop_at", helper + " adds the late column");
   assert.strictEqual(old.held, false);
   old.context[helper]();
   assert.deepStrictEqual(old.config("event_id"), [generated], helper + " keeps an existing id");
@@ -2414,6 +2426,91 @@ const recoded = worldWith(t => t.Config.push(["verification_code", "FIRST"]));
 recoded.tabs.get("Config").cells[6][1] = "SECOND";
 assert.strictEqual(boardOf(recoded).verificationCode, "SECOND", "an edit shows on the next board");
 assert.strictEqual(boardOf(recoded, { token: "wrong" }).verificationCode, undefined);
+
+// ---------------------------------------------------------------------------
+// Late claims (#43): a drop from before event_end that reaches the backend after it.
+// ---------------------------------------------------------------------------
+
+const HOUR = 60 * 60 * 1000;
+const windowEnd = new Date(Date.now() - HOUR);
+const windowStart = new Date(Date.now() - 48 * HOUR);
+const endedWorld = change => worldWith(t => {
+  t.Config[3][1] = windowStart;
+  t.Config[4][1] = windowEnd;
+  if (change) change(t);
+});
+const inTime = windowEnd.getTime() - 60 * 1000;
+const lateClaim = overrides => Object.assign(
+  { eventId: EVENT_ID, droppedAt: inTime, claimId: "late-1" }, overrides);
+
+const ended = endedWorld();
+const acceptedLate = claimTo(ended, lateClaim());
+assert.strictEqual(acceptedLate.status, "claimed");
+assert.strictEqual(acceptedLate.late, true, "the client is told, so it can label the post");
+const lateRow = ended.rows("Claims")[3];
+assert.strictEqual(lateRow[11].getTime(), inTime, "the row is marked with the reported time");
+assert(lateRow[6].getTime() > windowEnd.getTime(), "claimed_at stays the time it was recorded");
+assert(ended.rows("Audit")[2][4].startsWith("LATE CLAIM"));
+const lateReplay = claimTo(ended, lateClaim());
+assert.deepStrictEqual([lateReplay.status, lateReplay.replay, lateReplay.late],
+  ["claimed", true, true]);
+assert.strictEqual(ended.rows("Claims").length, 4);
+assert.strictEqual(claimTo(ended, lateClaim({ claimId: "late-2" })).late, false,
+  "a duplicate is not a late claim");
+assert(Array.from(ended.context.collectEventFindings(new Date())).some(f =>
+  f.sheet === "Claims" && f.row === 4 && f.field === "late_drop_at"), "it is listed for review");
+
+// The boundaries are inclusive, as the event window is.
+[windowEnd.getTime(), windowStart.getTime()].forEach(droppedAt =>
+  assert.strictEqual(claimTo(endedWorld(), lateClaim({ droppedAt })).status, "claimed"));
+
+// Everything else stays closed, says why in Audit, and keeps that answer.
+[
+  ["after the end", { droppedAt: windowEnd.getTime() + 1 }, /outside the event/],
+  ["before the start", { droppedAt: windowStart.getTime() - 1 }, /outside the event/],
+  ["in the future", { droppedAt: Date.now() + HOUR }, /outside the event/],
+  ["no drop time", { droppedAt: undefined }, /no event id or drop time/],
+  ["a text drop time", { droppedAt: String(inTime) }, /no event id or drop time/],
+  ["no event id", { eventId: undefined }, /no event id or drop time/],
+  ["past the grace period", {}, /more than 0.5 hours/, 0.5],
+  ["late claims off", {}, /more than 0 hours/, 0]
+].forEach(([label, overrides, reason, hours]) => {
+  const world = endedWorld(t => {
+    if (hours !== undefined) t.Config.push(["late_claim_hours", hours]);
+  });
+  assert.strictEqual(claimTo(world, lateClaim(overrides)).status, "event_closed", label);
+  assert.strictEqual(world.rows("Claims").length, 3, label);
+  assert(reason.test(world.rows("Audit")[2][4]), label + ": " + world.rows("Audit")[2][4]);
+  if (hours !== undefined) world.tabs.get("Config").cells[6][1] = 24;
+  const again = claimTo(world, lateClaim(overrides));
+  assert.deepStrictEqual([again.status, again.replay], ["event_closed", true], label);
+});
+assert.strictEqual(claimTo(endedWorld(), lateClaim({ eventId: "event-two-0123" })).error,
+  "event_changed");
+
+// Before the start nothing is late, and while the event is open the reported time is ignored.
+const early = worldWith(t => { t.Config[3][1] = new Date(Date.now() + HOUR); });
+assert.strictEqual(claimTo(early, lateClaim()).status, "event_closed");
+const live = claimTo(worldWith(), lateClaim({ droppedAt: Date.now() + 9 * HOUR }));
+assert.deepStrictEqual([live.status, live.late], ["claimed", false]);
+
+// A sheet that cannot mark the row answers with an error the client retries, not a rejection.
+const unmarked = endedWorld(t => t.Claims[0].pop());
+const viaPost = request => output(unmarked.context.doPost({ postData: { contents: JSON.stringify(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Alex", itemId: 4151 }, request)) } }));
+assert(/run setupSheet/.test(viaPost(lateClaim()).error));
+assert.strictEqual(unmarked.rows("Attempts").length, 2);
+unmarked.context.ensureLateColumn(unmarked.tabs.get("Claims"));
+assert.strictEqual(viaPost(lateClaim()).status, "claimed");
+
+// The mark lands under its header even when the organizer added a column first.
+const widened = endedWorld(t => {
+  t.Claims[0].pop();
+  t.Claims[0].push("my notes", "late_drop_at");
+});
+assert.strictEqual(claimTo(widened, lateClaim()).status, "claimed");
+assert.deepStrictEqual(widened.rows("Claims")[3].slice(11).map(String),
+  ["", String(new Date(inTime))]);
 
 // Neither tool is reachable from the public web app.
 const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("function handleBoard"));

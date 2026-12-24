@@ -126,6 +126,27 @@ arriving in the channel is, which is what **Test Dink** below it is for.
 The headline rides on the button itself, so `System check — 1 problem` is visible from the
 board without opening anything.
 
+### When the backend cannot be reached
+
+A drop is saved on your computer before it is sent, so an outage or a closed client does not lose it.
+If the first tries fail, the sidebar shows a line such as `1 claim awaiting sync`. Open it
+to see each drop, when it happened, and why it is waiting. The plugin retries after a board loads: as
+soon as a lost connection returns, otherwise after 1 minute and then at growing intervals up to 15.
+**Retry now** and **Refresh** do not wait. **Discard** asks first, then gives up on that drop.
+
+A retry is always the same claim, so a drop the sheet already recorded is never counted twice.
+
+- A claim is only sent for the character that got the drop, and only to the event it belongs to.
+- A drop from before the event ended still counts if it arrives within the organizer's
+  [late claim period](backend/README.md#late-claims), 24 hours by default.
+- A claim accepted after a delay is announced with its original drop time and labelled. **Its
+  screenshot is taken when the claim is accepted, so it may not show the drop.** The plugin
+  can ask Dink for a picture but does not take or send one itself, and asking at the moment of the
+  drop would announce a claim the sheet has not accepted. If the claim matters, take your own screenshot of the drop when chat says it is not claimed yet.
+- Up to 25 claims are kept. RuneLite writes its settings to disk periodically and when it closes, so
+  a crash right after a drop can still lose it.
+- With a backend too old to identify its events, claims are kept only until RuneLite closes.
+
 ### Finding a tile on a long board
 
 Under the team summary is a **Filters** strip, folded away until you open it. It searches,
@@ -214,8 +235,8 @@ including the dependency on the Loot Tracker plugin for non-NPC loot.
 Item ids are canonicalized (`ItemManager#canonicalize`) before matching, so noted, placeholder
 and equipped variants all resolve to the id on your board.
 
-Two safeguards keep the audit log clean: an in-flight set (RuneLite fires two events for some
-NPC kills) and resolved item/tile sets. A partial K-of-N response resolves only the contributed
+Three safeguards keep the audit log clean: an in-flight set (RuneLite fires two events for some
+NPC kills), the queue of claims without an answer, and resolved item/tile sets. A partial K-of-N response resolves only the contributed
 item, so a different accepted option can still advance the tile; completion resolves the whole
 tile. Each board refresh reconciles that local state with the authoritative Sheet, including
 organizer unclaims.
@@ -261,7 +282,11 @@ use **End sessions** in RuneScape account settings.
 4. A later unused option returns `duplicate` because the tile is complete.
 5. Interrupt a response after the Sheet commits → the same `claimId` replay returns the
    original result and the running client sends one Dink request.
-6. Admin unclaim one item → progress decreases; unclaim without `item_id` → all contributions
+6. Block the backend, get a drop, and restart the client → the sidebar shows the waiting claim.
+   Unblock it → one `Claims` row, and one post labelled with the original drop time.
+7. Set `event_end` between that drop and its delivery → the row has `late_drop_at` and the post says
+   *late claim*.
+8. Admin unclaim one item → progress decreases; unclaim without `item_id` → all contributions
    are removed and the tile fully reopens after refresh.
 
 ### A note on `mavenLocal()`
@@ -279,8 +304,11 @@ alone does not authorize board access or claims. It stops drive-by posts but not
 participant. The mitigations are visibility and reversibility:
 
 - Board lookup sends the player's RSN and event token to the organizer's Apps Script.
-- Contributions additionally send item id/name, loot source, a random claim id, and the event id
-  the backend gave the board. Both requests carry the message version.
+- Contributions additionally send item id/name, loot source, a random claim id, the time of the
+  drop, and the event id the backend gave the board. Both requests carry the message version.
+- Until the backend answers, a claim is saved in the RuneLite profile: RSN, item, loot source, drop
+  time, claim id, event id, and how often it was tried. Never the event token or backend URL. If you
+  sync that profile, RuneLite syncs these with it.
 - No RuneLite account hash is collected.
 - `Audit` stores only allowlisted operational fields; tokens and webhook URLs are redacted.
 - Request strings are stored as text. A loot source, claim id, item name, or RSN starting
@@ -317,8 +345,9 @@ See [SECURITY.md](SECURITY.md) for private vulnerability reporting and credentia
   Apps Script `/exec` URL. The client accepts any configured HTTPS URL and allows plain HTTP
   on `localhost`, `127.0.0.1`, and `::1` for local development. A board POST sends the
   `board` action, RSN, event token, and message version. A claim POST sends RSN, event token,
-  message version, event ID, canonical item ID, item name, loot source, and a random claim ID
-  that stays the same on retries.
+  message version, event ID, canonical item ID, item name, loot source, drop time, and a random
+  claim ID that stays the same on retries. A claim without an answer is kept in RuneLite's
+  configuration, without the token or URL, and retried after a board loads.
   [Settings and warning](src/main/java/dinkbingo/BingoConfig.java) ·
   [HTTP client](src/main/java/dinkbingo/BingoClient.java) ·
   [Request fields](src/main/java/dinkbingo/BingoResponses.java)
