@@ -15,7 +15,7 @@ const sheets = {
   ],
   Claims: [
     ["team", "tile_id", "tile_name", "item_id", "item_name", "rsn", "claimed_at",
-      "claim_id", "source", "progress_after", "completed_tile"]
+      "claim_id", "source", "progress_after", "completed_tile", "late_drop_at"]
   ],
   Audit: [
     ["ts", "rsn", "item_id", "result", "notes", "raw_payload", "tile_id"]
@@ -1838,12 +1838,15 @@ function organizerWorld(tabs) {
   const alerts = [];
   const world = {
     events, logs, alerts, tabs: new Map(), maxRows: 1000, held: false, uuid: 0,
-    answer: { button: "OK", text: "NEW EVENT" }, prompts: 0, onSleep() {}, failOn: {}
+    answer: { button: "OK", text: "NEW EVENT" }, prompts: 0, onSleep() {}, failOn: {},
+    menu: [], pages: [], choice: "YES", onAlert() {}
   };
 
   function makeSheet(name, rows) {
     const cells = rows.map(row => row.slice());
     const formulas = {};
+    // Columns formatted as plain text. Elsewhere Sheets turns digits into numbers.
+    const textColumns = new Set();
     let maxRows = world.maxRows;
     const lastRow = () => {
       for (let r = cells.length; r > 0; r--) {
@@ -1863,7 +1866,7 @@ function organizerWorld(tabs) {
       cells[r - 1][c - 1] = value;
     };
     const sh = {
-      cells, formulas,
+      cells, formulas, textColumns,
       getName: () => name,
       setName(next) {
         if (world.failOn.setName && next.startsWith(world.failOn.setName)) {
@@ -1879,6 +1882,7 @@ function organizerWorld(tabs) {
         const copied = cells.map(row => row.slice());
         if (world.failOn.truncateCopy === name) copied.pop();
         const copy = makeSheet("Copy of " + name, copied);
+        Object.assign(copy.formulas, formulas);
         world.tabs.set("Copy of " + name, copy);
         return copy;
       },
@@ -1886,6 +1890,15 @@ function organizerWorld(tabs) {
       getLastColumn: lastColumn,
       getMaxRows: () => maxRows,
       insertRowsAfter(_, count) { maxRows += count; },
+      insertRowAfter(r) {
+        maxRows++;
+        cells.splice(r, 0, []);
+      },
+      deleteRow(r) {
+        assert.strictEqual(world.held, true, "rows are only removed under the script lock");
+        if (world.failOn.deleteRow === r) throw new Error("delete failed");
+        cells.splice(r - 1, 1);
+      },
       getMaxColumns: () => 100,
       appendRow(row) {
         const at = lastRow() + 1;
@@ -1922,8 +1935,30 @@ function organizerWorld(tabs) {
             return range;
           },
           setValues(values) {
-            values.forEach((line, r) => line.forEach((cell, c) => write(row + r, column + c, cell)));
+            events.push("write " + name);
+            values.forEach((line, r) => line.forEach((cell, c) => {
+              const typed = !textColumns.has(column + c) && /^\d+$/.test(cell) ? Number(cell) : cell;
+              delete formulas[(row + r) + "," + (column + c)];
+              write(row + r, column + c, typed);
+            }));
+            if (world.failOn.write === name) throw new Error("write failed");
             return range;
+          },
+          setNumberFormat(format) {
+            for (let c = column; c < column + width; c++) {
+              if (format === "@") textColumns.add(c);
+            }
+            return range;
+          },
+          copyTo(target) {
+            if (world.failOn.restore) throw new Error("restore failed");
+            grid((r, c) => target.paste(r - row, c - column, cells[r - 1] && cells[r - 1][c - 1],
+              formulas[r + "," + c]));
+          },
+          paste(r, c, cell, formula) {
+            write(row + r, column + c, cell == null ? "" : cell);
+            delete formulas[(row + r) + "," + (column + c)];
+            if (formula) formulas[(row + r) + "," + (column + c)] = formula;
           },
           clearContent() {
             if (world.failOn.clear === name) throw new Error("clear failed");
@@ -1935,7 +1970,7 @@ function organizerWorld(tabs) {
             return range;
           }
         };
-        ["setBackground", "setFontWeight", "setFontColor", "setFontSize", "setNumberFormat"]
+        ["setBackground", "setFontWeight", "setFontColor", "setFontSize"]
           .forEach(method => { range[method] = () => range; });
         return range;
       }
@@ -1958,11 +1993,25 @@ function organizerWorld(tabs) {
   };
   const rule = new Proxy({}, { get: (_, key) => key === "build" ? () => ({}) : () => rule });
   const ui = {
-    Button: { OK: "OK", CANCEL: "CANCEL" },
-    ButtonSet: { OK_CANCEL: "OK_CANCEL" },
-    alert(text) {
+    Button: { OK: "OK", CANCEL: "CANCEL", YES: "YES", NO: "NO", CLOSE: "CLOSE" },
+    ButtonSet: { OK_CANCEL: "OK_CANCEL", YES_NO: "YES_NO" },
+    createMenu(name) {
+      const menu = {
+        addItem(label, handler) {
+          world.menu.push([name, label, handler]);
+          return menu;
+        },
+        addToUi() {}
+      };
+      return menu;
+    },
+    showModalDialog(page) { world.pages.push(page.html); },
+    showSidebar(page) { world.pages.push(page.html); },
+    alert(...args) {
       assert.strictEqual(world.held, false, "a dialog drops the script lock");
-      alerts.push(text);
+      alerts.push(args.length > 1 ? args[1] : args[0]);
+      world.onAlert();
+      return world.choice;
     },
     prompt() {
       assert.strictEqual(world.held, false, "a dialog drops the script lock");
@@ -1984,6 +2033,12 @@ function organizerWorld(tabs) {
       flush() {},
       newConditionalFormatRule: () => rule
     },
+    HtmlService: {
+      createHtmlOutput(html) {
+        const page = { html, setWidth: () => page, setHeight: () => page, setTitle: () => page };
+        return page;
+      }
+    },
     LockService: {
       getScriptLock: () => ({
         tryLock() {
@@ -1998,7 +2053,13 @@ function organizerWorld(tabs) {
     Utilities: {
       getUuid: () => "00000000-0000-4000-8000-" + String(++world.uuid).padStart(12, "0"),
       parseDate: context.Utilities.parseDate,
-      formatDate: () => "2026-01-20 12.00.00",
+      formatDate(date, zone, format) {
+        assert.strictEqual(zone, "America/New_York", "times are written in the sheet's zone");
+        // Winter dates, when that zone is UTC-05:00.
+        return format.endsWith(" z") ?
+          new Date(date.getTime() - 5 * 60 * 60 * 1000).toISOString().slice(0, 16)
+            .replace("T", " ") + " EST" : "2026-01-20 12.00.00";
+      },
       sleep(ms) {
         events.push("sleep");
         world.sleep = { ms, held: world.held };
@@ -2020,6 +2081,7 @@ function organizerWorld(tabs) {
 
 const PLAYER_TOKEN = "player-secret-0123456789";
 const ADMIN_TOKEN = "admin-secret-0123456789";
+const EVENT_ID = "event-one-0123";
 const claimedOn = new Date("2026-01-10T15:00:00Z");
 
 function eventTabs() {
@@ -2033,7 +2095,7 @@ function eventTabs() {
     ],
     Teams: [["rsn", "team"], ["Jake", "Team One"], ["Sam", "Team One"], ["Alex", "Team Two"]],
     Claims: [
-      sheets.Claims[0].slice(),
+      Array.from(context.SHEET_HEADERS.Claims),
       ["Team One", "whip", "Whip", 4151, "Abyssal whip", "Jake", claimedOn, "claim-a", "'=x", 1, true],
       ["Team One", "dye", "Any two dyes", 26807, "Green dye", "Sam", claimedOn, "claim-b", "", 1, false]
     ],
@@ -2044,7 +2106,8 @@ function eventTabs() {
     ],
     Config: [
       ["key", "value"], ["token", PLAYER_TOKEN], ["admin_token", ADMIN_TOKEN],
-      ["event_start", "2026-01-10 10:00"], ["event_end", "2999-01-10 10:00"]
+      ["event_start", "2026-01-10 10:00"], ["event_end", "2999-01-10 10:00"],
+      ["event_id", EVENT_ID]
     ]
   };
 }
@@ -2113,7 +2176,7 @@ assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no eve
   ["short token", t => { t.Config[1][1] = "bingo"; }, "WARNING", "Config", 2, "token"],
   ["shared token", t => { t.Config[2][1] = PLAYER_TOKEN; }, "ERROR", "Config", 3, "admin_token"],
   ["duplicate key", t => t.Config.push(["token", "another-secret-0123456789"]),
-    "WARNING", "Config", 6, "token"],
+    "WARNING", "Config", 7, "token"],
   ["unreadable start", t => { t.Config[3][1] = "01/10/2026"; },
     "ERROR", "Config", 4, "event_start"],
   ["reversed window", t => { t.Config[4][1] = "2026-01-09 10:00"; },
@@ -2121,9 +2184,33 @@ assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no eve
   ["finished event", t => { t.Config[4][1] = "2026-01-11 10:00"; },
     "WARNING", "Config", 5, "event_end"],
   ["retired webhook", t => t.Config.push(["discord_webhook", "https://discord.invalid/hook"]),
-    "WARNING", "Config", 6, "discord_webhook"],
+    "WARNING", "Config", 7, "discord_webhook"],
+  ["missing event id", t => t.Config.pop(), "WARNING", "Config", "", "event_id"],
+  ["blank event id", t => { t.Config[5][1] = ""; }, "WARNING", "Config", 6, "event_id"],
+  ["malformed event id", t => { t.Config[5][1] = "event one!"; }, "ERROR", "Config", 6, "event_id"],
+  ["admin token as event id", t => { t.Config[5][1] = ADMIN_TOKEN; },
+    "ERROR", "Config", 6, "event_id"],
+  ["token in the event name", t => t.Config.push(["event_name", "Join with " + PLAYER_TOKEN]),
+    "ERROR", "Config", 7, "event_name"],
+  ["oversized event name", t => t.Config.push(["event_name", "x".repeat(61)]),
+    "WARNING", "Config", 7, "event_name"],
+  ["event name read as a date", t => t.Config.push(["event_name", claimedOn]),
+    "WARNING", "Config", 7, "event_name"],
+  ["admin token as the code", t => t.Config.push(["verification_code", ADMIN_TOKEN]),
+    "ERROR", "Config", 7, "verification_code"],
+  ["oversized code", t => t.Config.push(["verification_code", "x".repeat(25)]),
+    "WARNING", "Config", 7, "verification_code"],
+  ["code read as a date", t => t.Config.push(["verification_code", claimedOn]),
+    "WARNING", "Config", 7, "verification_code"],
+  ["unreadable late window", t => t.Config.push(["late_claim_hours", "a day"]),
+    "ERROR", "Config", 7, "late_claim_hours"],
+  ["oversized late window", t => t.Config.push(["late_claim_hours", 169]),
+    "ERROR", "Config", 7, "late_claim_hours"],
+  ["no late column", t => t.Claims[0].pop(), "WARNING", "Claims", 1, "late_drop_at"],
+  ["late claim to review", t => t.Claims[1].push(claimedOn),
+    "WARNING", "Claims", 2, "late_drop_at"],
   ["retired announce flag", t => t.Config.push(["announce_from_backend", true]),
-    "WARNING", "Config", 6, "announce_from_backend"]
+    "WARNING", "Config", 7, "announce_from_backend"]
 ].forEach(([label, change, severity, sheetName, row, field]) => {
   const found = findingsFor(change);
   assert.deepStrictEqual(
@@ -2217,6 +2304,11 @@ assert.strictEqual(fresh.sleep.held, true, "the lock is held through the wait");
 assert(fresh.sleep.ms > fresh.context.LOCK_TIMEOUT_MS,
   "a claim that checked the old token must give up on the lock before the reset releases it");
 assert.strictEqual(fresh.held, false, "the lock is released");
+assert.notStrictEqual(fresh.config("event_id")[0], EVENT_ID, "a new event has a new id");
+assert(!fresh.config("token").concat(fresh.config("admin_token"))
+  .includes(fresh.config("event_id")[0]), "the event id is not a credential");
+assert.deepStrictEqual(fresh.config("event_name"), [""], "the old name is not carried over");
+assert.deepStrictEqual(fresh.config("verification_code"), [""], "nor is the old code");
 const newTokens = fresh.config("token").concat(fresh.config("admin_token"));
 assert.strictEqual(newTokens.length, 3);
 assert.strictEqual(newTokens[0], newTokens[1], "a duplicate row cannot keep an old token");
@@ -2240,6 +2332,17 @@ const firstClaim = claimWith(newTokens[0]);
 assert.strictEqual(firstClaim.status, "claimed");
 assert(!firstClaim.replay, "an old claim id does not replay into the new event");
 assert.strictEqual(fresh.rows("Claims").length, 2);
+
+// Even with the new token, a claim held over from the old event is refused.
+const carriedOver = output(fresh.context.handleClaim({
+  token: newTokens[0], rsn: "Sam", itemId: 26807, claimId: "claim-old", eventId: EVENT_ID
+}));
+assert.deepStrictEqual(carriedOver, { status: "error", error: "event_changed", retryable: false });
+assert.strictEqual(fresh.rows("Claims").length, 2, "an old event's claim adds no row");
+assert.strictEqual(output(fresh.context.handleClaim({
+  token: newTokens[0], rsn: "Sam", itemId: 26807, claimId: "claim-new",
+  eventId: fresh.config("event_id")[0]
+})).status, "progress");
 
 // Running it on an already empty sheet makes no archive tabs.
 const twice = worldWith(t => history.forEach(name => t[name].splice(1)));
@@ -2294,9 +2397,208 @@ assert.strictEqual(interrupted.held, false);
 assert.deepStrictEqual(interrupted.config("event_end"), ["2999-01-10 10:00"]);
 assert(!interrupted.config("token").includes(PLAYER_TOKEN));
 
+// ---------------------------------------------------------------------------
+// Event identity and version negotiation (#51).
+// ---------------------------------------------------------------------------
+
+const boardOf = (world, request) => output(world.context.handleBoard(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Jake" }, request)));
+const claimTo = (world, request) => output(world.context.handleClaim(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Alex", itemId: 4151, claimId: "claim-n" }, request)));
+
+const named = worldWith(t => t.Config.push(["event_name", "  Winter\n Bingo "]));
+const namedBoard = boardOf(named, { apiVersion: 3 });
+assert.strictEqual(namedBoard.eventId, EVENT_ID);
+assert.strictEqual(namedBoard.eventName, "Winter Bingo");
+assert.strictEqual(namedBoard.apiVersion, named.context.API_VERSION);
+assert.strictEqual(namedBoard.minClientApiVersion, named.context.MIN_CLIENT_API_VERSION);
+assert.strictEqual(boardOf(named).eventId, EVENT_ID, "the id is stable, and old clients still load");
+
+// A credential pasted into a row players are shown is withheld.
+const leaky = worldWith(t => {
+  t.Config[5][1] = ADMIN_TOKEN;
+  t.Config.push(["event_name", "admin is " + ADMIN_TOKEN]);
+});
+const leakyBoard = boardOf(leaky);
+assert.strictEqual(leakyBoard.eventId, null);
+assert.strictEqual(leakyBoard.eventName, "");
+assert(!JSON.stringify(leakyBoard).includes(ADMIN_TOKEN));
+
+// An unusable id cannot confirm a claim that names one, but a legacy client still claims.
+assert.strictEqual(claimTo(leaky, { eventId: EVENT_ID }).error, "event_changed");
+assert.strictEqual(claimTo(leaky).status, "claimed");
+
+// The mismatch is audited, adds no claim, and is not recorded as the claim id's answer.
+const mismatched = worldWith();
+assert.strictEqual(claimTo(mismatched, { eventId: "event-two-0123" }).error, "event_changed");
+assert.strictEqual(mismatched.rows("Claims").length, 3);
+assert.strictEqual(mismatched.rows("Attempts").length, 2);
+assert.strictEqual(mismatched.rows("Audit")[2][3], "event_changed");
+assert.strictEqual(claimTo(mismatched, { eventId: EVENT_ID }).status, "claimed");
+assert.strictEqual(claimTo(mismatched, { eventId: EVENT_ID }).replay, true);
+
+// Raising the minimum turns older clients away by name, on both requests and after the token.
+const strict = worldWith();
+strict.context.MIN_CLIENT_API_VERSION = 3;
+[boardOf(strict), claimTo(strict), claimTo(strict, { apiVersion: 2 })].forEach(answer => {
+  assert.strictEqual(answer.error, "client_outdated");
+  assert.strictEqual(answer.minClientApiVersion, 3);
+});
+assert.strictEqual(boardOf(strict, { token: "wrong" }).error, "bad_token");
+assert.strictEqual(boardOf(strict, { apiVersion: 3 }).status, "ok");
+assert.strictEqual(strict.rows("Claims").length, 3);
+
+// The setup and upgrade helpers fill in what is missing and nothing else.
+["setupSheet", "upgradeGroupedTiles"].forEach(helper => {
+  const old = worldWith(t => {
+    t.Config.pop();
+    t.Claims[0].pop();
+  });
+  // The workbook stub has no whole-column ranges, which only the formatting steps use.
+  const items = old.tabs.get("Items"), claims = old.tabs.get("Claims");
+  [items, claims].forEach(sh => {
+    const real = sh.getRange;
+    sh.getRange = (a, ...rest) => /^[A-Z]:[A-Z]$/.test(a) ?
+      { setNumberFormat() {} } : real(a, ...rest);
+  });
+  old.context[helper]();
+  const generated = old.config("event_id")[0];
+  assert(old.context.EVENT_ID_PATTERN.test(generated), helper + " generates an id");
+  assert.strictEqual(old.config("token")[0], PLAYER_TOKEN, helper + " leaves the token alone");
+  assert.deepStrictEqual(old.config("late_claim_hours"), [1]);
+  assert.strictEqual(old.rows("Claims")[0][11], "late_drop_at", helper + " adds the late column");
+  assert.strictEqual(old.held, false);
+  old.context[helper]();
+  assert.deepStrictEqual(old.config("event_id"), [generated], helper + " keeps an existing id");
+});
+
+// The verification code (#50) comes from Config, bounded, and is never a credential.
+const codeFor = value => boardOf(worldWith(t => {
+  if (value !== undefined) t.Config.push(["verification_code", value]);
+})).verificationCode;
+[
+  ["SUMMER26", "SUMMER26"], ["  Red \n Fox ", "Red Fox"], [2026, "2026"], ["", ""],
+  [undefined, ""], ["x".repeat(500), "x".repeat(24)], [claimedOn, ""],
+  [PLAYER_TOKEN, ""], ["code " + ADMIN_TOKEN, ""]
+].forEach(([configured, sent]) => {
+  assert.strictEqual(codeFor(configured), sent, "verification_code " + configured);
+});
+const recoded = worldWith(t => t.Config.push(["verification_code", "FIRST"]));
+recoded.tabs.get("Config").cells[6][1] = "SECOND";
+assert.strictEqual(boardOf(recoded).verificationCode, "SECOND", "an edit shows on the next board");
+assert.strictEqual(boardOf(recoded, { token: "wrong" }).verificationCode, undefined);
+
+// ---------------------------------------------------------------------------
+// Late claims (#43): a drop from before event_end that reaches the backend after it.
+// ---------------------------------------------------------------------------
+
+const HOUR = 60 * 60 * 1000;
+const windowEnd = new Date(Date.now() - HOUR / 2);
+const windowStart = new Date(Date.now() - 48 * HOUR);
+const endedWorld = change => worldWith(t => {
+  t.Config[3][1] = windowStart;
+  t.Config[4][1] = windowEnd;
+  if (change) change(t);
+});
+const inTime = windowEnd.getTime() - 60 * 1000;
+const lateClaim = overrides => Object.assign(
+  { eventId: EVENT_ID, droppedAt: inTime, claimId: "late-1" }, overrides);
+
+const ended = endedWorld();
+const acceptedLate = claimTo(ended, lateClaim());
+assert.strictEqual(acceptedLate.status, "claimed");
+assert.strictEqual(acceptedLate.late, true, "the client is told, so it can label the post");
+const lateRow = ended.rows("Claims")[3];
+assert.strictEqual(lateRow[11].getTime(), inTime, "the row is marked with the reported time");
+assert(lateRow[6].getTime() > windowEnd.getTime(), "claimed_at stays the time it was recorded");
+const inTimeEst = ended.context.sheetTime(new Date(inTime));
+assert(/^\d{4}-\d\d-\d\d \d\d:\d\d EST$/.test(inTimeEst));
+assert(ended.rows("Audit")[2][4].startsWith("LATE CLAIM, drop reported at " + inTimeEst));
+assert.strictEqual(acceptedLate.dropTime, inTimeEst, "the post can use the sheet's time zone");
+const lateReplay = claimTo(ended, lateClaim());
+assert.deepStrictEqual(
+  [lateReplay.status, lateReplay.replay, lateReplay.late, lateReplay.dropTime],
+  ["claimed", true, true, inTimeEst]);
+assert.strictEqual(ended.rows("Claims").length, 4);
+assert.strictEqual(claimTo(ended, lateClaim({ claimId: "late-2" })).late, false,
+  "a duplicate is not a late claim");
+assert(Array.from(ended.context.collectEventFindings(new Date())).some(f =>
+  f.sheet === "Claims" && f.row === 4 && f.field === "late_drop_at"), "it is listed for review");
+
+// The boundaries are inclusive, as the event window is.
+[windowEnd.getTime(), windowStart.getTime()].forEach(droppedAt =>
+  assert.strictEqual(claimTo(endedWorld(), lateClaim({ droppedAt })).status, "claimed"));
+
+// Without a setting the period is one hour.
+[[59, "claimed"], [61, "event_closed"]].forEach(([minutes, status]) => {
+  const end = Date.now() - minutes * 60 * 1000;
+  const world = endedWorld(t => { t.Config[4][1] = new Date(end); });
+  assert.strictEqual(claimTo(world, lateClaim({ droppedAt: end - 1000 })).status, status,
+    minutes + " minutes after the end");
+  if (status === "event_closed") {
+    assert(world.rows("Audit")[2][4].endsWith("received more than 1 hour after event_end"));
+  }
+});
+
+// Everything else stays closed, says why in Audit, and keeps that answer.
+[
+  ["after the end", { droppedAt: windowEnd.getTime() + 1 }, /outside the event/],
+  ["before the start", { droppedAt: windowStart.getTime() - 1 }, /outside the event/],
+  ["in the future", { droppedAt: Date.now() + HOUR }, /outside the event/],
+  ["no drop time", { droppedAt: undefined }, /no event id or drop time/],
+  ["a text drop time", { droppedAt: String(inTime) }, /no event id or drop time/],
+  ["no event id", { eventId: undefined }, /no event id or drop time/],
+  ["past the grace period", {}, /more than 0.25 hours/, 0.25],
+  ["late claims off", {}, /more than 0 hours/, 0]
+].forEach(([label, overrides, reason, hours]) => {
+  const world = endedWorld(t => {
+    if (hours !== undefined) t.Config.push(["late_claim_hours", hours]);
+  });
+  assert.strictEqual(claimTo(world, lateClaim(overrides)).status, "event_closed", label);
+  assert.strictEqual(world.rows("Claims").length, 3, label);
+  assert(reason.test(world.rows("Audit")[2][4]), label + ": " + world.rows("Audit")[2][4]);
+  // A drop that could be decided by hand leaves everything needed for that.
+  if (typeof lateClaim(overrides).droppedAt === "number" && lateClaim(overrides).eventId) {
+    assert(/^NOT COUNTED, drop reported at .* EST: /.test(world.rows("Audit")[2][4]), label);
+    assert(world.rows("Audit")[2][5].includes("droppedAt"), label);
+    assert.strictEqual(world.rows("Attempts")[2][1], "alex", label);
+  }
+  if (hours !== undefined) world.tabs.get("Config").cells[6][1] = 24;
+  const again = claimTo(world, lateClaim(overrides));
+  assert.deepStrictEqual([again.status, again.replay], ["event_closed", true], label);
+});
+assert.strictEqual(claimTo(endedWorld(), lateClaim({ eventId: "event-two-0123" })).error,
+  "event_changed");
+
+// Before the start nothing is late, and while the event is open the reported time is ignored.
+const early = worldWith(t => { t.Config[3][1] = new Date(Date.now() + HOUR); });
+assert.strictEqual(claimTo(early, lateClaim()).status, "event_closed");
+const live = claimTo(worldWith(), lateClaim({ droppedAt: Date.now() + 9 * HOUR }));
+assert.deepStrictEqual([live.status, live.late], ["claimed", false]);
+
+// A sheet that cannot mark the row answers with an error the client retries, not a rejection.
+const unmarked = endedWorld(t => t.Claims[0].pop());
+const viaPost = request => output(unmarked.context.doPost({ postData: { contents: JSON.stringify(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Alex", itemId: 4151 }, request)) } }));
+assert(/run setupSheet/.test(viaPost(lateClaim()).error));
+assert.strictEqual(unmarked.rows("Attempts").length, 2);
+unmarked.context.ensureLateColumn(unmarked.tabs.get("Claims"));
+assert.strictEqual(viaPost(lateClaim()).status, "claimed");
+
+// The mark lands under its header even when the organizer added a column first.
+const widened = endedWorld(t => {
+  t.Claims[0].pop();
+  t.Claims[0].push("my notes", "late_drop_at");
+});
+assert.strictEqual(claimTo(widened, lateClaim()).status, "claimed");
+assert.deepStrictEqual(widened.rows("Claims")[3].slice(11).map(String),
+  ["", String(new Date(inTime))]);
+
 // Neither tool is reachable from the public web app.
 const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("function handleBoard"));
-["validateEvent", "startNewEvent", "resetEventLocked"].forEach(name => {
+["validateEvent", "startNewEvent", "resetEventLocked", "onOpen", "importBoard",
+  "previewBoardImport", "applyBoardImport", "correctClaims", "listClaimedTiles", "listTileAudit",
+  "removeClaimedItem", "reopenTile", "correctClaim"].forEach(name => {
   assert(!publicSource.includes(name), name + " must not be dispatched by doGet or doPost");
   const world = worldWith();
   const before = world.snapshot();
@@ -2307,6 +2609,536 @@ const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("fu
   assert.strictEqual(answer.error, "bad_token");
   assert.strictEqual(world.snapshot(), before);
   assert.strictEqual(world.prompts, 0);
+  assert.deepStrictEqual(world.pages, []);
 });
+
+// ---------------------------------------------------------------------------
+// Organizer tools: board import (#48).
+// ---------------------------------------------------------------------------
+
+const CSV_HEADER = "tile_id,tile_name,item_id,item_name,points,required_count,notes\n";
+const DYES_CSV = "dye,Any two dyes,26807,Green dye,5,2,\n" +
+  "dye,Any two dyes,26809,Blue dye,5,2,\ndye,Any two dyes,26811,Red dye,5,2,\n";
+const SAME_CSV = CSV_HEADER + "whip,Whip,4151,Abyssal whip,3,1,\n" + DYES_CSV;
+const plain = value => JSON.parse(JSON.stringify(value));
+const preview = (world, text) => plain(world.context.previewBoardImport(text));
+const importErrors = text => {
+  const world = worldWith();
+  const before = world.snapshot();
+  const errors = preview(world, text).errors;
+  assert.throws(() => world.context.applyBoardImport(text, "any", true), /Nothing was changed/);
+  assert.strictEqual(world.snapshot(), before, "an invalid import changes nothing");
+  assert.strictEqual(world.held, false);
+  return errors;
+};
+
+// Invalid input is located by line or path.
+[
+  ["empty", "", /^There is nothing to import/],
+  ["blank lines", " \n\n", /^There is nothing to import/],
+  ["header only", CSV_HEADER, /^The board has no tiles/],
+  ["missing column", "tile_id,tile_name,item_id,item_name,points\n", /^line 1: .*required_count is missing/],
+  ["unknown column", CSV_HEADER.replace("notes", "note"), /^line 1: Unknown column "note"/],
+  ["repeated column", CSV_HEADER.replace("notes", "points"), /^line 1: .*points appears twice/],
+  ["unquoted comma", CSV_HEADER + "a,Whip, or not,4151,Whip,1,1,\n", /^line 2: Expected 7 values and found 8/],
+  ["open quote", CSV_HEADER + 'a,"Whip,4151,Whip,1,1,\n', /^line 2: A quoted value is never closed/],
+  ["stray quote", CSV_HEADER + 'a,Wh"ip,4151,Whip,1,1,\n', /^line 2: A quote is in the wrong place/],
+  ["duplicate item after a multi-line cell", CSV_HEADER +
+    'a,A,1,One,1,1,"two\nlines"\n\nb,B,1,One,1,1,\n', /^line 5, item_id: .*already listed on line 2/],
+  ["K larger than N", CSV_HEADER + "a,A,1,One,1,2,\n", /^line 2, required_count: .*requires 2 items but lists 1/],
+  ["inconsistent tile", CSV_HEADER + "a,A,1,One,1,1,\na,A,2,Two,4,1,\n", /^line 3, points: points differs from line 2/],
+  ["fractional id", CSV_HEADER + "a,A,1.5,One,1,1,\n", /^line 2, item_id/],
+  ["formula", CSV_HEADER + "a,=IMPORTXML(1),1,One,1,1,\n", /^line 2, tile_name: Text cannot start/],
+  ["lost apostrophe", CSV_HEADER + "'7,A,1,One,1,1,\n", /^line 2, tile_id: Text cannot start/],
+  ["bad JSON", "{", /^The JSON cannot be read/],
+  ["no tiles list", "[]", /^The JSON must be an object with a "tiles" list/],
+  ["numeric JSON tile id", '{"tiles":[{"tile_id":7,"tile_name":"A","items":[{"item_id":1,"item_name":"One"}]}]}',
+    /^tiles\[0\]\.tile_id: Put the value in quotes/],
+  ["misspelled JSON name", '{"tiles":[{"tile_id":"a","tile_name":"A","required":2,"items":[{"item_id":1,"item_name":"One"}]}]}',
+    /^tiles\[0\]: Unknown name "required"/],
+  ["JSON tile without items", '{"tiles":[{"tile_id":"a","tile_name":"A"}]}', /^tiles\[0\]\.items/],
+  ["JSON duplicate item", '{"tiles":[{"tile_id":"a","tile_name":"A","items":[{"item_id":1,"item_name":"One"},{"item_id":1,"item_name":"One"}]}]}',
+    /^tiles\[0\]\.items\[1\], item_id: .*listed on tiles\[0\]\.items\[0\]/]
+].forEach(([label, text, pattern]) => {
+  const errors = importErrors(text);
+  assert.strictEqual(errors.length, 1, label + ": " + errors.join(" | "));
+  assert(pattern.test(errors[0]), label + ": " + errors[0]);
+});
+assert.strictEqual(importErrors(CSV_HEADER + "a,,x,One,1,1,\nb,B,2,,1,0,\n").length, 4,
+  "every problem is reported at once");
+
+// Quoting, and CSV and JSON describing the same board, parse to the same rows.
+const quotedCsv = "\uFEFF" + CSV_HEADER.replace("\n", "\r\n") +
+  '007,"Whip, ""tentacle"" or not",4151,Abyssal whip,,,"two\r\nlines"\r\n' +
+  "1-2,Any two dyes,26807,Green dye,5,2,Any two\r\n1-2,Any two dyes,26809,Blue dye,5,2,Blue\r\n,,,,,,";
+const sameJson = JSON.stringify({ tiles: [
+  { tile_id: "007", tile_name: 'Whip, "tentacle" or not',
+    items: [{ item_id: 4151, item_name: "Abyssal whip", notes: "two\nlines" }] },
+  { tile_id: "1-2", tile_name: "Any two dyes", points: 5, required_count: 2, notes: "Any two",
+    items: [{ item_id: 26807, item_name: "Green dye" },
+      { item_id: 26809, item_name: "Blue dye", notes: "Blue" }] }
+] });
+const importedRows = [
+  ["007", 'Whip, "tentacle" or not', 4151, "Abyssal whip", 1, 1, "two\nlines"],
+  ["1-2", "Any two dyes", 26807, "Green dye", 5, 2, "Any two"],
+  ["1-2", "Any two dyes", 26809, "Blue dye", 5, 2, "Blue"]
+];
+[quotedCsv, sameJson].forEach(text => {
+  const world = worldWith(t => { t.Claims.splice(1); });
+  const before = world.snapshot();
+  const itemsBefore = world.rows("Items");
+  const plan = preview(world, text);
+  assert.deepStrictEqual(plan.errors, []);
+  assert.strictEqual(world.snapshot(), before, "a preview changes nothing");
+  assert.strictEqual(plan.changes.length, 4);
+  assert(plan.changes[1].startsWith('Add "1-2" (Any two dyes), 2 of 2, points 5: Green dye (26807)'));
+  assert(plan.changes[3].startsWith('Remove "dye"'));
+
+  world.onSleep = () => {
+    assert.strictEqual(world.rows("Items")[1][0], "007", "the lock outlasts the write");
+  };
+  world.context.applyBoardImport(text, plan.stamp, false);
+  assert.deepStrictEqual(world.rows("Items").slice(1, 4), importedRows);
+  assert.strictEqual(world.tabs.get("Items").getLastRow(), 4, "rows of the longer old board are gone");
+  assert.deepStrictEqual(world.rows("Items backup 2026-01-20 12.00.00"), itemsBefore);
+  assert.strictEqual(world.sleep.held, true);
+  assert(world.sleep.ms > world.context.LOCK_TIMEOUT_MS,
+    "a claim that read the old board must give up before the lock is released");
+  assert.strictEqual(world.held, false);
+  assert.deepStrictEqual(world.events, ["copy Items", "write Items", "sleep"],
+    "one write replaces the board, so no claim can read an empty one");
+  assert.strictEqual(output(world.context.handleBoard({ token: PLAYER_TOKEN, rsn: "Jake" })).total, 2);
+});
+
+// The preview says what changes, and what it does to claims that keep counting.
+const adjusted = preview(worldWith(),
+  CSV_HEADER + "whip,A whip,4151,Whip,4,1,new\n" +
+  "dye,Any two dyes,26807,Green dye,5,1,\ndye,Any two dyes,26809,Blue dye,5,1,\n");
+assert.deepStrictEqual(adjusted.conflicts, []);
+assert.deepStrictEqual(adjusted.changes, [
+  'Change "whip" (A whip): tile_name Whip → A whip; points 3 → 4; ' +
+    "rename Abyssal whip (4151) to Whip; new notes on Whip (4151)",
+  'Change "dye" (Any two dyes): required_count 2 → 1; remove Red dye (26811)'
+]);
+assert.deepStrictEqual(adjusted.effects, [
+  'Team One, "whip" (A whip): is worth 4 points instead of 3.',
+  'Team One, "dye" (Any two dyes): becomes complete at 1/1 and earns 5 points.'
+]);
+assert.deepStrictEqual(preview(worldWith(), SAME_CSV).changes, []);
+assert.deepStrictEqual(
+  preview(worldWith(), CSV_HEADER + DYES_CSV + "whip,Whip,4151,Abyssal whip,3,1,\n").changes,
+  ["Only the order or layout of the rows changes."]);
+// An Items tab that is broken now can still be replaced.
+assert.strictEqual(
+  preview(worldWith(t => { t.Items[1][4] = "three"; }), SAME_CSV).changes.length, 1);
+
+// Claims the new board has no place for are named first and need their own confirmation.
+const conflicted = worldWith();
+const conflictPlan = preview(conflicted, CSV_HEADER + DYES_CSV);
+assert.strictEqual(conflictPlan.conflicts.length, 1);
+assert(/^Claims row 2: tile_id "whip" is not in Items/.test(conflictPlan.conflicts[0]));
+const conflictBefore = conflicted.snapshot();
+assert.throws(() => conflicted.context.applyBoardImport(CSV_HEADER + DYES_CSV, conflictPlan.stamp),
+  /Confirm the conflicts/);
+assert.strictEqual(conflicted.snapshot(), conflictBefore);
+conflicted.context.applyBoardImport(CSV_HEADER + DYES_CSV, conflictPlan.stamp, true);
+assert.strictEqual(conflicted.rows("Claims").length, 3, "an import never removes claims");
+
+// Anything that leaves the organizer confirming a stale or failed import changes nothing.
+const NEW_CSV = CSV_HEADER + "whip,Whip,4151,Abyssal whip,9,1,\n" + DYES_CSV +
+  "bcp,Chestplate,11832,Bandos chestplate,1,1,\n";
+[
+  ["no preview", w => { w.useStamp = ""; }, /preview the import again/],
+  ["a hand edit after the preview", w => { w.tabs.get("Items").cells[1][6] = "edited"; },
+    /preview the import again/],
+  ["a claim after the preview that changes the effect",
+    w => w.tabs.get("Claims").appendRow(["Team Two", "whip", "Whip", 4151, "Abyssal whip", "Alex",
+      claimedOn, "claim-z", "", 1, true]), /preview the import again/],
+  ["a busy lock", w => { w.lockBusy = true; }, /busy recording a claim/],
+  ["an incomplete backup", w => { w.failOn.truncateCopy = "Items"; }, /backup failed.*does not match/],
+  ["a failed backup rename", w => { w.failOn.setName = "Items"; }, /backup failed.*rename failed/]
+].forEach(([label, prepare, pattern]) => {
+  const world = worldWith();
+  world.useStamp = preview(world, NEW_CSV).stamp;
+  prepare(world);
+  const before = world.snapshot();
+  assert.throws(() => world.context.applyBoardImport(NEW_CSV, world.useStamp, true), pattern, label);
+  assert.strictEqual(world.snapshot(), before, label + " leaves the sheet as it was");
+  assert.strictEqual(world.held, false, label + " releases the lock");
+});
+
+// A write that fails partway, or is stored differently, is rolled back with its formulas.
+[
+  ["a failed write", w => { w.failOn.write = "Items"; }, /previous board was restored. write failed/],
+  ["a changed value", w => {
+    w.context.readTiles = () => { throw new Error("unreadable"); };
+  }, /previous board was restored. unreadable/]
+].forEach(([label, prepare, pattern]) => {
+  const world = worldWith();
+  world.tabs.get("Items").formulas["2,4"] = "=A2";
+  const stamp = preview(world, NEW_CSV).stamp;
+  const before = world.rows("Items");
+  prepare(world);
+  assert.throws(() => world.context.applyBoardImport(NEW_CSV, stamp, false), pattern, label);
+  assert.deepStrictEqual(world.rows("Items").slice(0, before.length), before);
+  assert.strictEqual(world.tabs.get("Items").getLastRow(), before.length);
+  assert.strictEqual(world.tabs.get("Items").formulas["2,4"], "=A2");
+  assert.strictEqual(world.sleep.held, true);
+  assert.strictEqual(world.held, false);
+});
+const stuck = worldWith();
+const stuckStamp = preview(stuck, NEW_CSV).stamp;
+stuck.failOn.write = "Items";
+stuck.failOn.restore = true;
+assert.throws(() => stuck.context.applyBoardImport(NEW_CSV, stuckStamp, false),
+  /could not be restored.*"Items backup 2026-01-20 12\.00\.00"/);
+assert(stuck.tabs.has("Items backup 2026-01-20 12.00.00"));
+
+// Whole rows are replaced, so data beside them must not be left on the wrong tile.
+assert(/right of notes/.test(
+  preview(worldWith(t => { t.Items[1][7] = "image"; }), NEW_CSV).errors[0]));
+assert(/first columns must be/.test(
+  preview(worldWith(t => t.Items.forEach(row => row.splice(0, 2, row[1], row[0]))), NEW_CSV).errors[0]));
+
+// The documented examples import, and describe the same board.
+const readme = fs.readFileSync("backend/README.md", "utf8");
+const [csvExample, jsonExample] = ["csv", "json"].map(language => {
+  const example = new RegExp("```" + language + "\\n([^`]*)```").exec(readme)[1];
+  const plan = preview(worldWith(t => { t.Claims.splice(1); }), example);
+  assert.deepStrictEqual(plan.errors.concat(plan.warnings), []);
+  return plan.changes;
+});
+assert.deepStrictEqual(csvExample, jsonExample);
+
+// A board longer than the tab still fits.
+const longCsv = CSV_HEADER + Array.from({ length: 1200 },
+  (_, i) => `t${i},Tile ${i},${i + 1},Item ${i},1,1,\n`).join("");
+const long = worldWith(t => { t.Claims.splice(1); });
+long.context.applyBoardImport(longCsv, preview(long, longCsv).stamp, false);
+assert.strictEqual(long.rows("Items").length, 1201);
+
+// The menu opens a page whose script only calls functions that exist.
+function assertPage(world, handler, functions) {
+  world.context[handler]();
+  const page = world.pages.pop();
+  const script = /<script>([\s\S]*)<\/script>/.exec(page)[1];
+  new vm.Script(script);
+  assert(!/innerHTML|insertAdjacentHTML|document\.write/.test(script),
+    "sheet values must be shown as text");
+  functions.forEach(name => {
+    assert(script.includes("." + name + "("), handler + " calls " + name);
+    assert.strictEqual(typeof world.context[name], "function");
+  });
+}
+const menuWorld = worldWith();
+menuWorld.context.onOpen();
+menuWorld.menu.forEach(([, , handler]) =>
+  assert.strictEqual(typeof menuWorld.context[handler], "function"));
+assertPage(menuWorld, "importBoard", ["previewBoardImport", "applyBoardImport"]);
+assertPage(menuWorld, "correctClaims",
+  ["listClaimedTiles", "listTileAudit", "removeClaimedItem", "reopenTile"]);
+
+// ---------------------------------------------------------------------------
+// Organizer tools: claim corrections (#49).
+// ---------------------------------------------------------------------------
+
+// Two of three dyes makes the tile complete for Team One; Team Two holds one of them.
+const DYE_CLAIMS = [
+  ["Team One", "dye", "Any two dyes", 26809, "Blue dye", "Jake", claimedOn, "claim-d", "'=x", 2, true],
+  ["Team Two", "dye", "Any two dyes", 26807, "Green dye", "Alex", claimedOn, "claim-e", "", 1, false]
+];
+const dyeWorld = change => worldWith(t => {
+  t.Claims.push(...DYE_CLAIMS.map(row => row.slice()));
+  if (change) change(t);
+});
+const claimIds = world => world.rows("Claims").slice(1).map(row => row[7]);
+const exceptClaimsAndAudit = world => JSON.stringify(world.names()
+  .filter(name => name !== "Claims" && name !== "Audit").map(name => [name, world.rows(name)]));
+
+// What the sidebar lists.
+const listing = plain(dyeWorld().context.listClaimedTiles());
+assert.deepStrictEqual(listing.map(t => [t.team, t.tileId, t.progress, t.required, t.items.length]),
+  [["Team One", "dye", 2, 2, 2], ["Team One", "whip", 1, 1, 1], ["Team Two", "dye", 1, 2, 1]]);
+assert.deepStrictEqual(listing[0].items[1], {
+  id: 26809, name: "Blue dye", rsn: "Jake", claimedAt: "2026-01-20 12.00.00", source: "=x"
+});
+assert.deepStrictEqual(plain(dyeWorld().context.listTileAudit("whip")), [
+  { at: "2026-01-20 12.00.00", rsn: "jake", itemId: "4151", result: "claimed", notes: "" }
+]);
+assert.strictEqual(dyeWorld(t => {
+  for (let i = 0; i < 80; i++) t.Audit.push([claimedOn, "jake", i, "duplicate", "", "{}", "dye"]);
+}).context.listTileAudit("dye")[0].itemId, "79", "the newest rows come first");
+
+// A column added to the schema later does not break the sidebar on a sheet without it, and a
+// failed removal puts back whatever columns the sheet has.
+const wider = dyeWorld(t => {
+  t.Claims[0].push("added_later");
+  t.Claims.slice(1).forEach(row => row.push(claimedOn));
+});
+const older = dyeWorld();
+older.context.SHEET_HEADERS.Claims.push("added_later");
+older.context.SHEET_HEADERS.Audit.push("added_later");
+assert.deepStrictEqual(plain(older.context.listClaimedTiles()), listing);
+assert.strictEqual(older.context.listTileAudit("whip").length, 1);
+assert.deepStrictEqual(plain(wider.context.listClaimedTiles()), listing);
+const widerBefore = wider.snapshot();
+wider.failOn.deleteRow = 3;
+assert.throws(() => wider.context.reopenTile("Team One", "dye"), /left as it was/);
+assert.strictEqual(wider.snapshot(), widerBefore);
+
+// Removing one item from a completed tile reopens it, and touches nothing else.
+const partial = dyeWorld();
+const otherTabs = exceptClaimsAndAudit(partial);
+assert.strictEqual(partial.context.removeClaimedItem("Team One", "dye", 26809),
+  'Removed 1 claim. Team One is now at 1/2 on "dye".');
+assert.strictEqual(partial.alerts[0], "Team: Team One\nTile: Any two dyes (dye)\n" +
+  "Remove: Blue dye (26809), from Jake\nProgress: 2/2 → 1/2\n\n" +
+  "The tile reopens and the team loses its 5 points. What you remove can be claimed again.");
+assert.deepStrictEqual(claimIds(partial), ["claim-a", "claim-b", "claim-e"]);
+assert.strictEqual(exceptClaimsAndAudit(partial), otherTabs, "only Claims and Audit change");
+const editorAudit = partial.rows("Audit").pop();
+assert.deepStrictEqual([editorAudit[1], editorAudit[2], editorAudit[3], editorAudit[4], editorAudit[6]],
+  ["EDITOR", 26809, "unclaimed", "team Team One, tile dye, removed 1, progress 1/2", "dye"]);
+assert.deepStrictEqual(JSON.parse(editorAudit[5]),
+  { action: "editor_unclaim", team: "Team One", tile_id: "dye", item_id: 26809 });
+[PLAYER_TOKEN, ADMIN_TOKEN].forEach(token => {
+  assert(!JSON.stringify([partial.alerts, partial.logs, partial.pages, partial.rows("Audit"),
+    plain(partial.context.listClaimedTiles()), plain(partial.context.listTileAudit("dye"))])
+    .includes(token));
+});
+// The next drop counts against the corrected state.
+assert.strictEqual(output(partial.context.handleClaim({ token: PLAYER_TOKEN, rsn: "Sam",
+  itemId: 26811, itemName: "Red dye", claimId: "after-correction" })).status, "claimed");
+
+// Reopening removes the team's whole tile and leaves the other team's.
+const reopened = dyeWorld();
+assert.strictEqual(reopened.context.reopenTile("Team One", "dye"),
+  'Removed 2 claims. Team One is now at 0/2 on "dye".');
+assert(/Green dye \(26807\), from Sam\nRemove: Blue dye/.test(reopened.alerts[0]));
+assert.deepStrictEqual(claimIds(reopened), ["claim-a", "claim-e"]);
+
+// The endpoint and the sidebar make the same change.
+const byToken = dyeWorld();
+output(byToken.context.handleUnclaim({ admin_token: ADMIN_TOKEN, team: "Team One", tile_id: "dye" }));
+assert.deepStrictEqual(byToken.rows("Claims"), reopened.rows("Claims"));
+assert.strictEqual(byToken.rows("Audit").pop()[1], "ADMIN");
+
+// Rows that stop the event can be listed and removed while they do.
+const orphaned = dyeWorld(t => {
+  t.Claims.push(["Team Two", "gone", "Old tile", 5, "Relic", "Alex", claimedOn, "claim-f", "", 1, true]);
+  t.Claims.push(DYE_CLAIMS[1].slice(0, 7).concat("claim-g", "", 1, false));
+});
+assert.deepStrictEqual(plain(orphaned.context.listClaimedTiles())
+  .filter(t => t.team === "Team Two").map(t => [t.tileId, t.progress, t.required]),
+[["dye", 1, 2], ["gone", 1, 0]]);
+orphaned.context.reopenTile("Team Two", "gone");
+assert(orphaned.alerts[0].includes("could not be read from Items"));
+assert.strictEqual(orphaned.context.removeClaimedItem("Team Two", "dye", 26807),
+  'Removed 2 claims. Team Two is now at 0/2 on "dye".');
+orphaned.context.readClaims(orphaned.context.readTiles());
+const brokenItems = dyeWorld(t => { t.Items[1][4] = "three"; });
+brokenItems.context.reopenTile("Team One", "whip");
+assert.deepStrictEqual(claimIds(brokenItems), ["claim-b", "claim-d", "claim-e"]);
+
+// Nothing changes unless what was confirmed is still exactly what would happen.
+const addClaim = (team, itemId, id) => w => w.tabs.get("Claims").appendRow(
+  [team, "dye", "Any two dyes", itemId, "Dye", "Sam", claimedOn, id, "", 2, true]);
+[
+  ["declining", w => { w.choice = "NO"; }, null],
+  ["closing the dialog", w => { w.choice = "CLOSE"; }, null],
+  ["a busy lock", w => { w.lockBusy = true; }, /busy recording a claim/],
+  ["a failed removal", w => { w.failOn.deleteRow = 3; }, /Claims was left as it was. delete failed/]
+].forEach(([label, prepare, pattern]) => {
+  const world = dyeWorld();
+  prepare(world);
+  const before = world.snapshot();
+  const attempt = () => world.context.reopenTile("Team One", "dye");
+  if (pattern) assert.throws(attempt, pattern, label);
+  else assert.strictEqual(attempt(), "Nothing was changed.");
+  assert.strictEqual(world.snapshot(), before, label + " changes nothing");
+  assert.strictEqual(world.held, false);
+});
+// The restored rows are still text, so the claim id and source read back as they were.
+const restored = dyeWorld();
+restored.failOn.deleteRow = 3;
+assert.throws(() => restored.context.reopenTile("Team One", "dye"));
+assert.deepStrictEqual(restored.tabs.get("Claims").cells[3].slice(7, 9), ["'claim-d", "'=x"]);
+
+// A drop recorded while the dialog is open changes the result on the same tile only.
+const raced = dyeWorld(t => t.Claims.splice(3, 1));
+raced.onAlert = () => {
+  raced.onAlert = () => {};
+  assert.strictEqual(output(raced.context.handleClaim({ token: PLAYER_TOKEN, rsn: "Jake",
+    itemId: 26811, itemName: "Red dye", claimId: "during-dialog" })).status, "claimed");
+};
+assert.throws(() => raced.context.removeClaimedItem("Team One", "dye", 26807),
+  /changed while you were confirming/);
+assert.deepStrictEqual(claimIds(raced), ["claim-a", "claim-b", "claim-e", "during-dialog"]);
+const unrelated = dyeWorld(t => t.Claims.splice(4, 1));
+unrelated.onAlert = () => addClaim("Team Two", 26811, "other-team")(unrelated);
+unrelated.context.removeClaimedItem("Team One", "dye", 26807);
+assert.deepStrictEqual(claimIds(unrelated), ["claim-a", "claim-d", "other-team"]);
+
+// Repeating a correction, including one confirmed twice at once, removes nothing more.
+assert.throws(() => partial.context.removeClaimedItem("Team One", "dye", 26809), /no longer recorded/);
+const doubled = dyeWorld();
+doubled.onAlert = () => {
+  doubled.onAlert = () => {};
+  doubled.context.removeClaimedItem("Team One", "dye", 26807);
+};
+assert.throws(() => doubled.context.removeClaimedItem("Team One", "dye", 26807), /no longer recorded/);
+assert.strictEqual(doubled.rows("Claims").length, 4);
+
+// A missing item id must not become a whole-tile removal.
+[undefined, null, "", "26807", NaN].forEach(itemId => {
+  const world = dyeWorld();
+  assert.throws(() => world.context.removeClaimedItem("Team One", "dye", itemId), /Choose an item/);
+  assert.strictEqual(world.alerts.length, 0);
+});
+assert.throws(() => dyeWorld().context.reopenTile("", "dye"), /Choose a tile/);
+
+// ---------------------------------------------------------------------------
+// Recent team activity in the board response (#44)
+// ---------------------------------------------------------------------------
+
+const boardFor = (world, rsn) => output(world.context.doPost({ postData: { contents:
+  JSON.stringify({ action: "board", token: PLAYER_TOKEN, rsn, team: "Team Two" }) } }));
+
+const activityWorld = worldWith(t => {
+  t.Claims.push(
+    ["Team Two", "whip", "Whip", 4151, "Abyssal whip", "Alex", claimedOn, "claim-d", "", 1, true],
+    ["Team One", "dye", "Old tile name", 26809, "Old blue dye", "Jake", claimedOn, "claim-e",
+      "Secret source", 2, true]);
+});
+const activityBefore = activityWorld.snapshot();
+const teamOneActivity = boardFor(activityWorld, "Jake").activity;
+// Also the exact field list: no claim id, source, or row number.
+assert.deepStrictEqual(teamOneActivity, [
+  { itemId: 26809, itemName: "Old blue dye", tileName: "Any two dyes", claimedBy: "Jake",
+    claimedAt: claimedOn.toISOString(), progress: 2, required: 2, completed: true },
+  { itemId: 26807, itemName: "Green dye", tileName: "Any two dyes", claimedBy: "Sam",
+    claimedAt: claimedOn.toISOString(), progress: 1, required: 2, completed: false },
+  { itemId: 4151, itemName: "Abyssal whip", tileName: "Whip", claimedBy: "Jake",
+    claimedAt: claimedOn.toISOString(), progress: 1, required: 1, completed: true }
+], "newest row first, and rows with equal timestamps stay in a fixed order");
+assert.deepStrictEqual(boardFor(activityWorld, "Alex").activity.map(entry => entry.claimedBy),
+  ["Alex"], "a team sees only its own contributions, whatever team the request names");
+assert.deepStrictEqual(boardFor(activityWorld, "Nobody").activity, []);
+assert.strictEqual(activityWorld.snapshot(), activityBefore, "a board request writes nothing");
+
+const wholeResponse = JSON.stringify(boardFor(activityWorld, "Jake"));
+["claim-", "Secret source", PLAYER_TOKEN, ADMIN_TOKEN, "raw_payload"].forEach(secret => {
+  assert(!wholeResponse.includes(secret), secret + " must not be returned");
+});
+
+// An unclaim renumbers what is left, even though the stored progress_after still says 2.
+output(activityWorld.context.handleUnclaim({
+  admin_token: ADMIN_TOKEN, team: "Team One", tile_id: "dye", item_id: 26807
+}));
+const afterUnclaim = boardFor(activityWorld, "Jake");
+assert.deepStrictEqual(
+  afterUnclaim.activity.map(entry => [entry.itemId, entry.progress, entry.completed]),
+  [[26809, 1, false], [4151, 1, true]]);
+assert.strictEqual(afterUnclaim.tiles.find(tile => tile.id === "dye").claimed, false);
+
+const busyWorld = worldWith(t => {
+  t.Claims.splice(1);
+  for (let i = 1; i <= 40; i++) {
+    t.Items.push(["t" + i, "Tile " + i, i, "x".repeat(500), 1, 1, ""]);
+    t.Claims.push(["Team One", "t" + i, "", i, i === 40 ? "" : "Item " + i, "Jake", "",
+      "bulk-" + i, "", 1, true]);
+  }
+});
+const busyActivity = boardFor(busyWorld, "Jake").activity;
+assert.deepStrictEqual(busyActivity.map(entry => entry.itemId),
+  Array.from({ length: 15 }, (_, i) => 40 - i), "only the newest 15 are returned");
+assert.strictEqual(busyActivity[0].itemName, "x".repeat(100),
+  "a blank recorded name falls back to Items, and long text is cut");
+assert.strictEqual(busyActivity[0].claimedAt, null, "a missing time is reported as missing");
+
+// ---------------------------------------------------------------------------
+// Team standings in the board response (#45)
+// ---------------------------------------------------------------------------
+
+const claimed = (team, tileId, itemId, id) =>
+  [team, tileId, "", itemId, "", "Jake", claimedOn, id, "Secret source", 1, true];
+const standingsWorld = worldWith(t => {
+  t.Teams = [["rsn", "team"], ["Pat", "Zed"], ["Jake", "Bravo"], ["Sam", "Bravo"],
+    ["Alex", "Alpha"], ["Kim", "Idle"], ["Lee", "Partial"]];
+  t.Claims.splice(1);
+  t.Claims.push(
+    // Zed: 5 points from one grouped tile. Alpha and Bravo: 3 points each. Partial: 1 of 2.
+    claimed("Zed", "dye", 26807, "s-1"), claimed("Zed", "dye", 26809, "s-2"),
+    claimed("Bravo", "whip", 4151, "s-3"), claimed("Alpha", "whip", 4151, "s-4"),
+    claimed("Partial", "dye", 26811, "s-5"),
+    // Nobody is on this team, so it has no row here or on the Leaderboard.
+    claimed("Ghost", "whip", 4151, "s-6"));
+});
+const row = (rank, team, points, completed, yours) =>
+  ({ rank, team, points, completed, remaining: 2 - completed, yours: !!yours });
+assert.deepStrictEqual(boardFor(standingsWorld, "Jake").standings, {
+  teamCount: 5,
+  teams: [row(1, "Zed", 5, 1), row(2, "Alpha", 3, 1), row(2, "Bravo", 3, 1, true),
+    row(4, "Idle", 0, 0), row(4, "Partial", 0, 0)]
+});
+assert.deepStrictEqual(
+  boardFor(standingsWorld, "Alex").standings.teams.filter(team => team.yours).map(t => t.team),
+  ["Alpha"], "each caller has their own team marked");
+assert.strictEqual(boardFor(standingsWorld, "Nobody").standings, null);
+assert(!/s-\d|Secret source|secret-0123/.test(JSON.stringify(boardFor(standingsWorld, "Jake"))));
+
+// The caller's row agrees with the tiles in the same response.
+const standingsBoard = boardFor(standingsWorld, "Pat");
+const zed = standingsBoard.standings.teams.find(team => team.yours);
+const zedTiles = standingsBoard.tiles.filter(tile => tile.claimed);
+assert.strictEqual(zed.completed, zedTiles.length);
+assert.strictEqual(zed.remaining, standingsBoard.remaining);
+assert.strictEqual(zed.points, zedTiles.reduce((sum, tile) => sum + tile.points, 0));
+
+// Dropping back under the threshold takes the points away again.
+output(standingsWorld.context.handleUnclaim({
+  admin_token: ADMIN_TOKEN, team: "Zed", tile_id: "dye", item_id: 26807
+}));
+assert.deepStrictEqual(boardFor(standingsWorld, "Pat").standings.teams, [
+  row(1, "Alpha", 3, 1), row(1, "Bravo", 3, 1),
+  row(3, "Idle", 0, 0), row(3, "Partial", 0, 0), row(3, "Zed", 0, 0, true)]);
+
+// An invalid Claims row refuses the whole response instead of ranking teams on it.
+[claimed("Alpha", "gone", 4151, "bad-1"), claimed("Alpha", "whip", 26811, "bad-2"),
+  claimed("Alpha", "whip", 4151, "bad-3")].forEach(bad => {
+  const answer = boardFor(worldWith(t => t.Claims.push(bad, claimed("Alpha", "whip", 4151, "x"))),
+    "Jake");
+  assert.strictEqual(answer.status, "error");
+  assert.strictEqual(answer.standings, undefined);
+  assert.strictEqual(answer.activity, undefined);
+});
+
+const manyTeams = boardFor(worldWith(t => {
+  t.Teams.splice(1);
+  for (let i = 100; i < 170; i++) t.Teams.push(["Player " + i, "Team " + i]);
+  t.Claims.splice(1);
+  t.Claims.push(claimed("Team 169", "whip", 4151, "c-1"));
+}), "Player 168").standings;
+assert.strictEqual(manyTeams.teamCount, 70);
+assert.strictEqual(manyTeams.teams.length, 51, "the first 50 teams and the caller's own");
+assert.strictEqual(manyTeams.teams[0].team, "Team 169");
+assert.deepStrictEqual(manyTeams.teams[50], row(2, "Team 168", 0, 0, true));
+
+// ---------------------------------------------------------------------------
+// The organizer tools, late claims, and team views share one script.
+// ---------------------------------------------------------------------------
+
+// Apps Script keeps the last of two functions with one name and says nothing.
+const topLevelNames = Array.from(code.matchAll(/^(?:function|var|const|let)\s+(\w+)/gm), m => m[1]);
+assert.deepStrictEqual(topLevelNames.filter((name, i) => topLevelNames.indexOf(name) !== i), []);
+
+// A late claim is listed and removed like any other, and leaves the team views with its row.
+const lateRemoved = endedWorld();
+assert.strictEqual(claimTo(lateRemoved, lateClaim()).late, true);
+const lateTeam = lateRemoved.rows("Claims")[3][0];
+assert.strictEqual(boardOf(lateRemoved, { rsn: "Alex" }).activity.length, 1);
+lateRemoved.context.removeClaimedItem(lateTeam, "whip", 4151);
+assert.strictEqual(lateRemoved.rows("Claims").length, 3);
+assert.strictEqual(boardOf(lateRemoved, { rsn: "Alex" }).activity.length, 0);
 
 console.log("Apps Script grouped-tile and security tests passed");

@@ -1,5 +1,7 @@
 package dinkbingo;
 
+import com.google.gson.Gson;
+import dinkbingo.BingoResponses.ClaimResponse;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.events.GameStateChanged;
@@ -8,6 +10,7 @@ import net.runelite.client.callback.ClientThread;
 import net.runelite.client.chat.ChatMessageManager;
 import net.runelite.client.chat.QueuedMessage;
 import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.events.ProfileChanged;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.ui.ClientToolbar;
@@ -20,6 +23,7 @@ import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
 import java.lang.reflect.Field;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -81,6 +85,8 @@ class BingoPluginLifecycleTest {
     @Mock
     private BingoVerificationOverlay verificationOverlay;
 
+    private final FakeConfig savedConfig = new FakeConfig();
+    private PendingClaims pendingClaims;
     private BingoPlugin plugin;
 
     @BeforeEach
@@ -95,6 +101,9 @@ class BingoPluginLifecycleTest {
         inject("config", config);
         inject("bingoClient", bingoClient);
         inject("detector", detector);
+        pendingClaims = new PendingClaims(bingoClient, savedConfig.manager, new Gson(),
+            mock(DropPictures.class));
+        inject("pendingClaims", pendingClaims);
         inject("announcer", announcer);
         inject("panel", panel);
         inject("pluginManager", pluginManager);
@@ -157,6 +166,77 @@ class BingoPluginLifecycleTest {
         verify(panel).clearFilters();
 
         plugin.onConfigChanged(configChanged("eventToken"));
+
+        verify(panel, times(2)).clearFilters();
+    }
+
+    /** The organizer reused the Sheet, so the URL is the same and only the event id is new. */
+    @Test
+    void aBoardForADifferentEventStartsTheClientStateOver() throws Exception {
+        BingoBoard first = board("Team One", "event-one-0123");
+        BingoBoard next = board("Team One", "event-two-0123");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(first)),
+            CompletableFuture.completedFuture(BoardResult.of(first)),
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One"))),
+            CompletableFuture.completedFuture(BoardResult.of(next)));
+
+        plugin.startUp();
+        plugin.refreshBoard();
+        // A board that names no event proves nothing about which one it is.
+        plugin.refreshBoard();
+        verify(detector, never()).reset();
+        verify(panel, times(1)).clearFilters();
+
+        plugin.refreshBoard();
+
+        InOrder order = inOrder(detector, panel);
+        order.verify(detector).reset();
+        order.verify(panel).clearFilters();
+        order.verify(panel).resetFreshness();
+        order.verify(detector).setBoard(next);
+        order.verify(panel).markRefreshSucceeded();
+    }
+
+    /** The overlay shows whatever the board says, marked once that can no longer be confirmed. */
+    @Test
+    void theOverlayFollowsTheBoardAndItsFreshness() throws Exception {
+        BingoBoard board = board("Team One", "event-one-0123");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board)),
+            CompletableFuture.completedFuture(BoardResult.unreachable()),
+            CompletableFuture.completedFuture(BoardResult.rejected("bad_token")),
+            CompletableFuture.completedFuture(BoardResult.of(board)));
+        GameStateChanged loggedOut = new GameStateChanged();
+        loggedOut.setGameState(GameState.LOGIN_SCREEN);
+
+        plugin.startUp();
+        plugin.refreshBoard();
+        plugin.refreshBoard();
+        plugin.refreshBoard();
+        plugin.onGameStateChanged(loggedOut);
+
+        InOrder order = inOrder(verificationOverlay);
+        order.verify(verificationOverlay).clearEvent();
+        order.verify(verificationOverlay).showEvent(board.getEvent(), false);
+        order.verify(verificationOverlay, times(2)).showEvent(board.getEvent(), true);
+        order.verify(verificationOverlay).showEvent(board.getEvent(), false);
+        order.verify(verificationOverlay).clearEvent();
+    }
+
+    /** Logging out clears the board, but not the memory of which event it was. */
+    @Test
+    void anEventThatChangedWhileLoggedOutIsStillNoticed() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One", "event-one-0123"))),
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One", "event-two-0123"))));
+        GameStateChanged loggedOut = new GameStateChanged();
+        loggedOut.setGameState(GameState.LOGIN_SCREEN);
+
+        plugin.startUp();
+        plugin.onGameStateChanged(loggedOut);
+        verify(panel, times(1)).clearFilters();
+        plugin.refreshBoard();
 
         verify(panel, times(2)).clearFilters();
     }
@@ -750,6 +830,134 @@ class BingoPluginLifecycleTest {
         assertTrue(captor.getValue().getRuneLiteFormattedMessage().contains("handed to Dink"));
     }
 
+    // ------------------------------------------------------------------
+    // claims without an answer (#43)
+    // ------------------------------------------------------------------
+
+    /** The outage outlasted the client. The next run claims the drop and says how old it is. */
+    @Test
+    void aClaimLeftByAnEarlierRunIsAnnouncedOnceItIsAccepted() throws Exception {
+        saveClaim(savedConfig, "event-one-0123", "Jake");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(CompletableFuture.completedFuture(
+            BoardResult.of(board("Team One", "event-one-0123"))));
+        ClaimResponse accepted = accepted(true);
+        when(bingoClient.submitClaimOnce(any()))
+            .thenReturn(CompletableFuture.completedFuture(accepted));
+
+        plugin.startUp();
+
+        verify(announcer).announce(accepted, "Abyssal demon",
+            Instant.ofEpochMilli(1_700_000_000_000L));
+        assertTrue(savedConfig.saved.isEmpty());
+        // Every later board load finds nothing left to send.
+        plugin.refreshBoard();
+        verify(bingoClient, times(1)).submitClaimOnce(any());
+    }
+
+    @Test
+    void aSavedClaimIsNotSentToANewEventOrForAnotherPlayer() throws Exception {
+        saveClaim(savedConfig, "event-one-0123", "Jake");
+        when(bingoClient.fetchBoard(anyString())).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One", "event-two-0123"))),
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One", "event-one-0123"))));
+
+        plugin.startUp();
+        when(player.getName()).thenReturn("Sam");
+        plugin.refreshBoard();
+
+        verify(bingoClient, never()).submitClaimOnce(any());
+        assertEquals(1, savedConfig.saved.size());
+    }
+
+    /** Dink would picture the login screen, so the answer is asked for again after login. */
+    @Test
+    void anAnswerThatArrivesWithNobodyLoggedInIsNotAnnouncedYet() throws Exception {
+        saveClaim(savedConfig, "event-one-0123", "Jake");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(CompletableFuture.completedFuture(
+            BoardResult.of(board("Team One", "event-one-0123"))));
+        CompletableFuture<ClaimResponse> request = new CompletableFuture<>();
+        ClaimResponse accepted = accepted(false);
+        when(bingoClient.submitClaimOnce(any()))
+            .thenReturn(request, CompletableFuture.completedFuture(accepted));
+        GameStateChanged loggedOut = new GameStateChanged();
+        loggedOut.setGameState(GameState.LOGIN_SCREEN);
+
+        plugin.startUp();
+        plugin.onGameStateChanged(loggedOut);
+        request.complete(accepted);
+        verify(announcer, never()).announce(any(), anyString(), any());
+        assertEquals(1, savedConfig.saved.size());
+
+        plugin.refreshBoard();
+        verify(announcer, times(1)).announce(any(), anyString(), any());
+        assertTrue(savedConfig.saved.isEmpty());
+    }
+
+    @Test
+    void shutdownKeepsTheClaimForTheNextRun() throws Exception {
+        saveClaim(savedConfig, "event-one-0123", "Jake");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(CompletableFuture.completedFuture(
+            BoardResult.of(board("Team One", "event-one-0123"))));
+        CompletableFuture<ClaimResponse> request = new CompletableFuture<>();
+        when(bingoClient.submitClaimOnce(any())).thenReturn(request);
+
+        plugin.startUp();
+        plugin.shutDown();
+        request.complete(accepted(false));
+
+        verify(announcer, never()).announce(any(), anyString(), any());
+        assertEquals(1, savedConfig.saved.size());
+    }
+
+    /** A failure is said once in chat, however long the claim then waits. */
+    @Test
+    void anUndecidedClaimIsReportedOnceAndKept() throws Exception {
+        saveClaim(savedConfig, "event-one-0123", "Jake");
+        when(config.chatMessageOnClaim()).thenReturn(true);
+        when(bingoClient.fetchBoard("Jake")).thenReturn(CompletableFuture.completedFuture(
+            BoardResult.of(board("Team One", "event-one-0123"))));
+        when(bingoClient.submitClaimOnce(any()))
+            .thenReturn(CompletableFuture.completedFuture(null));
+
+        plugin.startUp();
+        plugin.refreshBoard();
+        plugin.refreshBoard();
+
+        verify(bingoClient, times(3)).submitClaimOnce(any());
+        ArgumentCaptor<QueuedMessage> said = ArgumentCaptor.forClass(QueuedMessage.class);
+        verify(chatMessageManager, times(1)).queue(said.capture());
+        assertTrue(said.getValue().getRuneLiteFormattedMessage().contains("saved and will be retried"));
+        verify(announcer, never()).announce(any(), anyString(), any());
+    }
+
+    /** The other profile may point at another event, so nothing from this one carries over. */
+    @Test
+    void switchingProfileLoadsThatProfilesClaims() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(CompletableFuture.completedFuture(
+            BoardResult.of(board("Team One", "event-one-0123"))));
+        when(bingoClient.submitClaimOnce(any())).thenReturn(new CompletableFuture<>());
+        plugin.startUp();
+        verify(bingoClient, never()).submitClaimOnce(any());
+
+        saveClaim(savedConfig, "event-one-0123", "Jake");
+        plugin.onProfileChanged(new ProfileChanged());
+
+        verify(detector).reset();
+        verify(bingoClient, times(1)).submitClaimOnce(any());
+    }
+
+    private static void saveClaim(FakeConfig config, String eventId, String rsn) {
+        config.saved.put("pendingClaim.a-1", new Gson().toJson(new PendingClaim(
+            "a-1", eventId, rsn, 4151, "Abyssal whip", "Abyssal demon", 1_700_000_000_000L, 0, null)));
+    }
+
+    private static ClaimResponse accepted(boolean late) {
+        ClaimResponse response = new ClaimResponse();
+        response.setStatus(BingoResponses.CLAIMED);
+        response.setLate(late);
+        return response;
+    }
+
     private void runTestHandler() {
         captureTestHandler().run();
     }
@@ -906,6 +1114,11 @@ class BingoPluginLifecycleTest {
             }
         }
         throw new AssertionError("No row named " + name);
+    }
+
+    private static BingoBoard board(String team, String eventId) {
+        return new BingoBoard(team, board(team).getTiles(), true,
+            EventInfo.of(eventId, "", EventInfo.API_VERSION));
     }
 
     private static BingoBoard board(String team) {

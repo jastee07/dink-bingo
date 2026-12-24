@@ -88,6 +88,39 @@ class SystemCheckTest {
         assertEquals(SystemCheck.State.NOT_CHECKED, row(check, "Event token").getState());
     }
 
+    /** An older deployment still claims drops, so it is a warning that says who can fix it. */
+    @Test
+    void aBackendWithoutAVersionWarnsButStillWorks() {
+        BingoBoard modern = board("Team One", true);
+        SystemCheck check = SystemCheck.evaluate(ready()
+            .board(new BingoBoard("Team One", modern.getTiles(), true))
+            .build());
+
+        SystemCheck.Row version = row(check, "Backend version");
+        assertEquals(SystemCheck.State.WARNING, version.getState());
+        assertTrue(version.getAction().contains("organizer"), version.getAction());
+        assertEquals(SystemCheck.State.READY, row(check, "Claim detection").getState());
+    }
+
+    @Test
+    void aPluginTooOldForTheBackendSaysToUpdateThePlugin() {
+        SystemCheck check = SystemCheck.evaluate(ready()
+            .fetch(SystemStatus.Fetch.REJECTED)
+            .backendError("client_outdated")
+            .build());
+
+        SystemCheck.Row version = row(check, "Backend version");
+        assertEquals(SystemCheck.State.FAILED, version.getState());
+        assertTrue(version.getAction().contains("Plugin Hub"), version.getAction());
+        assertEquals(SystemCheck.State.READY, row(check, "Backend").getState());
+    }
+
+    @Test
+    void theEventRowNamesTheEvent() {
+        assertEquals("Winter Bingo — Open",
+            row(SystemCheck.evaluate(ready().build()), "Event").getDetail());
+    }
+
     /** The most common setup mistake, and the one the player cannot fix themselves. */
     @Test
     void anRsnMissingFromTheTeamsTabSaysExactlyWhatToAskFor() {
@@ -403,7 +436,8 @@ class SystemCheckTest {
             "bow", "Twisted bow", 1, 1, 0,
             Collections.singletonList(item), Collections.emptyList(),
             false, null, null, null);
-        return new BingoBoard(team, Collections.singletonList(tile), eventOpen);
+        return new BingoBoard(team, Collections.singletonList(tile), eventOpen,
+            EventInfo.of("event-one-0123", "Winter Bingo", EventInfo.API_VERSION));
     }
 
     private static SystemCheck.Row row(SystemCheck check, String name) {

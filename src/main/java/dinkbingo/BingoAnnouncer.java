@@ -11,10 +11,14 @@ import javax.inject.Inject;
 import javax.inject.Singleton;
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.StringJoiner;
 import java.util.regex.Pattern;
@@ -60,6 +64,9 @@ public class BingoAnnouncer {
      */
     private static final Pattern MARKDOWN_METACHARACTER = Pattern.compile("[\\\\`*_~|\\[\\]]");
 
+    private static final DateTimeFormatter DROP_TIME_FORMAT =
+        DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm 'UTC'", Locale.ROOT).withZone(ZoneOffset.UTC);
+
     private final EventBus eventBus;
     private final BingoConfig config;
 
@@ -70,6 +77,15 @@ public class BingoAnnouncer {
     }
 
     public void announce(ClaimResponse claim, String source) {
+        announce(claim, source, null);
+    }
+
+    /**
+     * @param droppedAt when the drop happened, for a claim that was not accepted straight away;
+     *                  null otherwise. Dink takes its screenshot now, so the post has to say that
+     *                  the picture is not of the drop.
+     */
+    public void announce(ClaimResponse claim, String source, @Nullable Instant droppedAt) {
         if (claim == null || !claim.isAnnounceable()) {
             return;
         }
@@ -79,7 +95,8 @@ public class BingoAnnouncer {
         String team = claim.getTeam() != null ? claim.getTeam() : "their team";
 
         Map<String, Object> data = newPayload(
-            claim.isProgress() ? "Bingo tile progress" : "Bingo tile completed",
+            (claim.isProgress() ? "Bingo tile progress" : "Bingo tile completed")
+                + (claim.isLate() ? " (late claim)" : droppedAt != null ? " (delayed claim)" : ""),
             claim.isProgress() ? config.progressMessage() : config.notifyMessage());
         data.put("thumbnail", ITEM_ICON_URL + claim.getItemId() + ".png");
 
@@ -112,9 +129,24 @@ public class BingoAnnouncer {
         if (source != null && !source.isEmpty()) {
             fields.add(field("Source", source, true));
         }
+        if (droppedAt != null) {
+            // The organizer's time zone when the backend gave it, so it reads like the Sheet.
+            String dropTime = claim.getDropTime() == null || claim.getDropTime().trim().isEmpty()
+                ? DROP_TIME_FORMAT.format(droppedAt) : BingoErrors.summarize(claim.getDropTime());
+            fields.add(field("Drop Time", dropTime + " (from the player's computer)", false));
+            fields.add(field(claim.isLate() ? "Late Claim" : "Delayed Claim",
+                (claim.isLate() ? "Recorded after the event ended. " : "Recorded after a delay. ")
+                    + "Any screenshot was taken when the claim was recorded, not at the drop. "
+                    + "The player may have one from the drop saved on their computer.",
+                false));
+        }
         data.put("fields", fields);
 
         Map<String, Object> metadata = new HashMap<>();
+        if (droppedAt != null) {
+            metadata.put("droppedAt", droppedAt.toString());
+            metadata.put("late", claim.isLate());
+        }
         metadata.put("itemId", claim.getItemId());
         metadata.put("itemName", itemName);
         metadata.put("tileId", claim.getTileId());
