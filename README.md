@@ -139,7 +139,7 @@ A retry is always the same claim, so a drop the sheet already recorded is never 
 
 - A claim is only sent for the character that got the drop, and only to the event it belongs to.
 - A drop from before the event ended still counts if it arrives within the organizer's
-  [late claim period](backend/README.md#late-claims), 24 hours by default.
+  [late claim period](backend/README.md#late-claims), one hour by default.
 - A claim accepted after a delay is announced with its original drop time and labelled. **Its
   screenshot is taken when the claim is accepted, so it may not show the drop.** Dink takes a picture
   when it is told to announce something and cannot be given an earlier one. The plugin therefore also

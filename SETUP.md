@@ -150,7 +150,7 @@ Keep `admin_token` and the editable Sheet URL to yourself.
 
 ### After the event ends
 
-Drops from before `event_end` can still arrive for 24 hours, for example from a player whose
+Drops from before `event_end` can still arrive for one hour, for example from a player whose
 connection was down. They count, and the standings can change until then. Each one is marked in the
 `late_drop_at` column of `Claims`, and `validateEvent` lists them.
 
@@ -282,7 +282,7 @@ to Dink, and the line does not mention it.
 Nothing to do: the drop is saved, the sidebar says `1 claim awaiting sync`, and it is
 claimed when the backend answers, even if you restart RuneLite. Log in on the same character so it can
 be sent. A drop from before the event ended still counts if it arrives within the late claim period,
-24 hours unless the organizer changed it.
+one hour unless the organizer changed it. Get back online and log in before then.
 
 The screenshot Dink posts later is taken when the claim goes through and may not show the drop. The
 post says so, and gives the original drop time. The plugin also saves a picture from the moment of the

@@ -87,7 +87,7 @@ var VERIFICATION_CODE_MAX_LENGTH = 24;
 
 // How long after event_end a claim for a drop from before it is still accepted, unless Config
 // sets late_claim_hours. 0 turns late claims off. See lateClaimDecision.
-var LATE_CLAIM_HOURS = 24;
+var LATE_CLAIM_HOURS = 1;
 var LATE_CLAIM_MAX_HOURS = 168;
 
 // Filled in only for a claim accepted after event_end, with the drop time the player's client
@@ -1490,7 +1490,8 @@ function lateClaimDecision(cfg, body, received) {
   var uncounted = 'NOT COUNTED, drop reported at ' + sheetTime(droppedAt) + ': ';
   var hours = lateClaimHours(cfg);
   if (received.getTime() > end.getTime() + hours * 60 * 60 * 1000) {
-    return { reason: uncounted + 'received more than ' + hours + ' hours after event_end' };
+    return { reason: uncounted + 'received more than ' + hours +
+      (hours === 1 ? ' hour' : ' hours') + ' after event_end' };
   }
   // Received after event_end, so this also refuses a time in the future.
   if (body.droppedAt > end.getTime() || (start && body.droppedAt < start.getTime())) {
