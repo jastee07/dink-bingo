@@ -37,8 +37,8 @@ isn't detected, and a troubleshooting table. The summary below is the short vers
 
 Follow [`backend/README.md`](backend/README.md): create a Sheet, paste
 [`backend/Code.gs`](backend/Code.gs), run `setupSheet`, fill in the `Items` and `Teams` tabs,
-and deploy as a web app. Keep the `/exec` URL and the `token`. The generated `Leaderboard`
-tab shows each team's completed count, earned points, remaining tiles, remaining points, and a
+run `validateEvent` to check them, and deploy as a web app. Keep the `/exec` URL and the
+`token`. The generated `Leaderboard` tab shows each team's completed count, earned points, remaining tiles, remaining points, and a
 tile-by-team progress matrix; it is a derived view and never decides whether a contribution
 succeeds.
 
@@ -62,6 +62,7 @@ Verify it with the `curl` smoke tests in that README **before** configuring the 
 setup problems are deployment permissions, and they're far easier to spot from a terminal.
 Existing sheets must follow the
 [schema and security upgrade steps](backend/README.md#upgrading-an-existing-sheet) before reuse.
+To run another event on the same Sheet, use [`startNewEvent`](backend/README.md#starting-a-new-event).
 
 ### 2. Each player
 

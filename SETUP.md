@@ -64,6 +64,10 @@ config. Total player-side effort is about a minute.
    when progress reaches `required_count`. Make corrections in `Items`, `Teams`, or `Claims`;
    do not type over the leaderboard formulas.
 
+9. **Check it** — run `validateEvent` from the Apps Script editor. It lists every problem it finds,
+   with the row and the fix, on a `Validation` tab. Fix them until it says `READY`. See
+   [Checking an event](backend/README.md#checking-an-event).
+
 When updating a sheet from the original one-item schema, run `upgradeGroupedTiles` once before
 deploying. It adds and backfills tile and threshold columns without deleting claims. Existing
 rows become 1-of-1 tiles and existing claim rows become completed contributions. The threshold
@@ -132,6 +136,14 @@ Keep `admin_token` and the editable Sheet URL to yourself.
   Players see the corrected progress on their next refresh (default 5 min, or the panel's
   Refresh button). Removing one item from a completed tile also removes its points until the
   threshold is reached again.
+
+### Reusing the sheet for another event
+
+Run `startNewEvent` from the Apps Script editor. It archives `Claims`, `Attempts`, and `Audit` to
+dated tabs, clears the live ones, replaces both tokens, and blanks the event dates. Every player is
+disconnected until you send them the new `token`; the `/exec` URL does not change. Read
+[Starting a new event](backend/README.md#starting-a-new-event) first, especially if you want to keep
+the final leaderboard.
 
 ---
 

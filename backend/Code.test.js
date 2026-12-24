@@ -1666,4 +1666,492 @@ Object.keys(formulaSnapshot).forEach(name => {
   sheets[name] = formulaSnapshot[name];
 });
 
+// ---------------------------------------------------------------------------
+// Organizer tools: validateEvent (#47) and startNewEvent (#40).
+//
+// These read and write whole tabs, so they run against a small in-memory workbook in their own
+// vm context rather than the row-array stubs above.
+// ---------------------------------------------------------------------------
+
+function columnNumber(letters) {
+  return letters.split("").reduce((n, letter) => n * 26 + letter.charCodeAt(0) - 64, 0);
+}
+
+function organizerWorld(tabs) {
+  const events = [];
+  const logs = [];
+  const alerts = [];
+  const world = {
+    events, logs, alerts, tabs: new Map(), maxRows: 1000, held: false, uuid: 0,
+    answer: { button: "OK", text: "NEW EVENT" }, prompts: 0, onSleep() {}, failOn: {}
+  };
+
+  function makeSheet(name, rows) {
+    const cells = rows.map(row => row.slice());
+    const formulas = {};
+    let maxRows = world.maxRows;
+    const lastRow = () => {
+      for (let r = cells.length; r > 0; r--) {
+        if ((cells[r - 1] || []).some(cell => cell !== "" && cell != null)) return r;
+      }
+      return 0;
+    };
+    const lastColumn = () => cells.reduce((widest, row) => Math.max(widest, row.length), 0);
+    const read = (r, c) => {
+      const cell = cells[r - 1] && cells[r - 1][c - 1];
+      return cell == null ? "" : sheetCellValue(cell);
+    };
+    const write = (r, c, value) => {
+      if (r > maxRows) throw new Error("range is outside the sheet");
+      while (cells.length < r) cells.push([]);
+      while (cells[r - 1].length < c) cells[r - 1].push("");
+      cells[r - 1][c - 1] = value;
+    };
+    const sh = {
+      cells, formulas,
+      getName: () => name,
+      setName(next) {
+        if (world.failOn.setName && next.startsWith(world.failOn.setName)) {
+          throw new Error("rename failed");
+        }
+        world.tabs.delete(name);
+        name = next;
+        world.tabs.set(name, sh);
+        return sh;
+      },
+      copyTo() {
+        events.push("copy " + name);
+        const copied = cells.map(row => row.slice());
+        if (world.failOn.truncateCopy === name) copied.pop();
+        const copy = makeSheet("Copy of " + name, copied);
+        world.tabs.set("Copy of " + name, copy);
+        return copy;
+      },
+      getLastRow: lastRow,
+      getLastColumn: lastColumn,
+      getMaxRows: () => maxRows,
+      insertRowsAfter(_, count) { maxRows += count; },
+      getMaxColumns: () => 100,
+      appendRow(row) {
+        const at = lastRow() + 1;
+        row.forEach((cell, index) => write(at, index + 1, cell));
+      },
+      getDataRange: () => sh.getRange(1, 1, Math.max(lastRow(), 1), Math.max(lastColumn(), 1)),
+      getRange(a, b, height, width) {
+        let row = a, column = b;
+        height = height || 1;
+        width = width || 1;
+        if (typeof a === "string") {
+          const ref = /^([A-Z]+)(\d+)(?::([A-Z]+)(\d+))?$/.exec(a);
+          row = Number(ref[2]);
+          column = columnNumber(ref[1]);
+          if (ref[3]) {
+            height = Number(ref[4]) - row + 1;
+            width = columnNumber(ref[3]) - column + 1;
+          }
+        }
+        const grid = pick => Array.from({ length: height }, (_, r) =>
+          Array.from({ length: width }, (_, c) => pick(row + r, column + c)));
+        const range = {
+          getValues: () => grid(read),
+          getValue: () => read(row, column),
+          getFormulas: () => grid((r, c) => formulas[r + "," + c] || ""),
+          getDisplayValues: () => grid((r, c) => String(read(r, c))),
+          setFormula(formula) {
+            formulas[row + "," + column] = formula;
+            return range;
+          },
+          setValue(value) {
+            events.push("set " + name + " " + read(row, 1));
+            write(row, column, value);
+            return range;
+          },
+          setValues(values) {
+            values.forEach((line, r) => line.forEach((cell, c) => write(row + r, column + c, cell)));
+            return range;
+          },
+          clearContent() {
+            if (world.failOn.clear === name) throw new Error("clear failed");
+            events.push("clear " + name);
+            grid((r, c) => {
+              if (cells[r - 1] && c <= cells[r - 1].length) cells[r - 1][c - 1] = "";
+              delete formulas[r + "," + c];
+            });
+            return range;
+          }
+        };
+        ["setBackground", "setFontWeight", "setFontColor", "setFontSize", "setNumberFormat"]
+          .forEach(method => { range[method] = () => range; });
+        return range;
+      }
+    };
+    ["setColumnWidth", "setColumnWidths", "setFrozenColumns", "setTabColor", "insertColumnsAfter",
+      "setConditionalFormatRules"].forEach(method => { sh[method] = () => {}; });
+    return sh;
+  }
+
+  Object.keys(tabs).forEach(name => world.tabs.set(name, makeSheet(name, tabs[name])));
+  const spreadsheet = {
+    getSheetByName: name => world.tabs.get(name) || null,
+    insertSheet(name) {
+      const sh = makeSheet(name, []);
+      world.tabs.set(name, sh);
+      return sh;
+    },
+    deleteSheet(sh) { world.tabs.delete(sh.getName()); },
+    getSpreadsheetTimeZone: () => "America/New_York"
+  };
+  const rule = new Proxy({}, { get: (_, key) => key === "build" ? () => ({}) : () => rule });
+  const ui = {
+    Button: { OK: "OK", CANCEL: "CANCEL" },
+    ButtonSet: { OK_CANCEL: "OK_CANCEL" },
+    alert(text) {
+      assert.strictEqual(world.held, false, "a dialog drops the script lock");
+      alerts.push(text);
+    },
+    prompt() {
+      assert.strictEqual(world.held, false, "a dialog drops the script lock");
+      world.prompts++;
+      return {
+        getSelectedButton: () => world.answer.button,
+        getResponseText: () => world.answer.text
+      };
+    }
+  };
+  const log = (...args) => logs.push(args.join(" "));
+  world.context = vm.createContext({
+    console: { log, warn: log, error: log },
+    ContentService: context.ContentService,
+    CacheService: context.CacheService,
+    SpreadsheetApp: {
+      getActiveSpreadsheet: () => spreadsheet,
+      getUi: () => ui,
+      flush() {},
+      newConditionalFormatRule: () => rule
+    },
+    LockService: {
+      getScriptLock: () => ({
+        tryLock() {
+          if (world.lockBusy) return false;
+          world.held = true;
+          return true;
+        },
+        hasLock: () => world.held,
+        releaseLock() { world.held = false; }
+      })
+    },
+    Utilities: {
+      getUuid: () => "00000000-0000-4000-8000-" + String(++world.uuid).padStart(12, "0"),
+      parseDate: context.Utilities.parseDate,
+      formatDate: () => "2026-01-20 12.00.00",
+      sleep(ms) {
+        events.push("sleep");
+        world.sleep = { ms, held: world.held };
+        world.onSleep();
+      }
+    }
+  });
+  vm.runInContext(code, world.context);
+  world.context.setupLeaderboard(
+    world.tabs.get("Leaderboard") || spreadsheet.insertSheet("Leaderboard"));
+  events.length = 0;
+  world.rows = name => world.tabs.get(name).getDataRange().getValues();
+  world.config = key => world.rows("Config").filter(row => row[0] === key).map(row => row[1]);
+  world.names = () => Array.from(world.tabs.keys()).sort();
+  world.snapshot = () => JSON.stringify(Array.from(world.tabs.keys()).sort()
+    .filter(name => name !== "Validation").map(name => [name, world.rows(name)]));
+  return world;
+}
+
+const PLAYER_TOKEN = "player-secret-0123456789";
+const ADMIN_TOKEN = "admin-secret-0123456789";
+const claimedOn = new Date("2026-01-10T15:00:00Z");
+
+function eventTabs() {
+  return {
+    Items: [
+      sheets.Items[0].slice(),
+      ["whip", "Whip", 4151, "Abyssal whip", 3, 1, ""],
+      ["dye", "Any two dyes", 26807, "Green dye", 5, 2, ""],
+      ["dye", "Any two dyes", 26809, "Blue dye", 5, 2, ""],
+      ["dye", "Any two dyes", 26811, "Red dye", 5, 2, ""]
+    ],
+    Teams: [["rsn", "team"], ["Jake", "Team One"], ["Sam", "Team One"], ["Alex", "Team Two"]],
+    Claims: [
+      sheets.Claims[0].slice(),
+      ["Team One", "whip", "Whip", 4151, "Abyssal whip", "Jake", claimedOn, "claim-a", "'=x", 1, true],
+      ["Team One", "dye", "Any two dyes", 26807, "Green dye", "Sam", claimedOn, "claim-b", "", 1, false]
+    ],
+    Audit: [sheets.Audit[0].slice(), [claimedOn, "jake", 4151, "claimed", "", "{}", "whip"]],
+    Attempts: [
+      sheets.Attempts[0].slice(),
+      ["claim-c", "jake", "Team One", 4151, "duplicate", "whip", "Whip", "Abyssal whip", true, claimedOn]
+    ],
+    Config: [
+      ["key", "value"], ["token", PLAYER_TOKEN], ["admin_token", ADMIN_TOKEN],
+      ["event_start", "2026-01-10 10:00"], ["event_end", "2999-01-10 10:00"]
+    ]
+  };
+}
+
+function worldWith(change) {
+  const tabs = eventTabs();
+  if (change) change(tabs);
+  return organizerWorld(tabs);
+}
+
+function findingsFor(change) {
+  const world = worldWith(change);
+  return Array.from(world.context.collectEventFindings(new Date()));
+}
+
+const healthy = worldWith();
+const healthyBefore = healthy.snapshot();
+healthy.context.validateEvent();
+assert.strictEqual(healthy.rows("Validation")[1][0], "READY: no problems found");
+assert(healthy.alerts[0].startsWith("READY: no problems found"));
+assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no event tab");
+
+// Every category, each located. "row" is the row an organizer has to open.
+[
+  ["missing tab", t => delete t.Teams, "ERROR", "Teams", "", ""],
+  ["missing optional tab", t => delete t.Attempts, "WARNING", "Attempts", "", ""],
+  ["missing column", t => { t.Items[0][5] = ""; }, "ERROR", "Items", 1, "required_count"],
+  ["retired column left among the live ones",
+    t => t.Claims.forEach(row => row.splice(9, 0, "")), "ERROR", "Claims", 1, "progress_after"],
+  ["reordered Teams", t => t.Teams.forEach(row => row.reverse()), "WARNING", "Teams", 1, "rsn"],
+  ["blank tile_id", t => { t.Items[1][0] = ""; t.Claims.splice(1, 1); },
+    "ERROR", "Items", 2, "tile_id"],
+  ["blank tile_name", t => { t.Items[1][1] = ""; }, "ERROR", "Items", 2, "tile_name"],
+  ["blank item_name", t => { t.Items[1][3] = ""; }, "ERROR", "Items", 2, "item_name"],
+  ["malformed item id", t => { t.Items[4][2] = "26811x"; }, "ERROR", "Items", 5, "item_id"],
+  ["duplicate item id", t => t.Items.push(["w2", "W2", 4151, "Whip", 1, 1, ""]),
+    "ERROR", "Items", 6, "item_id"],
+  ["bad points", t => { t.Items[1][4] = "three"; }, "ERROR", "Items", 2, "points"],
+  ["negative points", t => { t.Items[1][4] = -1; }, "WARNING", "Items", 2, "points"],
+  ["bad threshold", t => { t.Items[1][5] = 0; }, "ERROR", "Items", 2, "required_count"],
+  ["inconsistent name", t => { t.Items[4][1] = "Dyes"; }, "ERROR", "Items", 5, "tile_name"],
+  ["inconsistent points", t => { t.Items[4][4] = 6; }, "ERROR", "Items", 5, "points"],
+  ["inconsistent threshold", t => { t.Items[4][5] = 3; }, "ERROR", "Items", 5, "required_count"],
+  ["unreachable threshold", t => { t.Items[1][5] = 2; }, "ERROR", "Items", 2, "required_count"],
+  ["empty board", t => { t.Items.splice(1); t.Claims.splice(1); }, "ERROR", "Items", "", ""],
+  ["duplicate player", t => t.Teams.push(["JAKE_", "Team One"]), "ERROR", "Teams", 5, "rsn"],
+  ["player without team", t => t.Teams.push(["Pat", ""]), "ERROR", "Teams", 5, "team"],
+  ["team without player", t => t.Teams.push(["", "Team One"]), "ERROR", "Teams", 5, "rsn"],
+  ["team variant by case", t => t.Teams.push(["Pat", "team one"]), "WARNING", "Teams", 5, "team"],
+  ["team variant by whitespace", t => t.Teams.push(["Pat", "Team One "]),
+    "WARNING", "Teams", 5, "team"],
+  ["claim for unknown tile", t => { t.Claims[1][1] = "gone"; }, "ERROR", "Claims", 2, "tile_id"],
+  ["claim for unlisted item", t => { t.Claims[1][3] = 995; }, "ERROR", "Claims", 2, "item_id"],
+  ["claim for unknown team", t => { t.Claims[1][0] = "Team Zero"; },
+    "WARNING", "Claims", 2, "team"],
+  ["duplicate contribution", t => t.Claims.push(t.Claims[1].slice(0, 7).concat("d", "", 1, true)),
+    "ERROR", "Claims", 4, "item_id"],
+  ["duplicate claim id", t => { t.Claims[2][7] = "claim-a"; }, "ERROR", "Claims", 3, "claim_id"],
+  ["incomplete claim", t => { t.Claims[2][0] = ""; }, "WARNING", "Claims", 3, ""],
+  ["bad claim date", t => { t.Claims[1][6] = "tuesday"; }, "ERROR", "Claims", 2, "claimed_at"],
+  ["missing token", t => { t.Config[1][1] = ""; }, "ERROR", "Config", 2, "token"],
+  ["missing admin token", t => t.Config.splice(2, 1), "ERROR", "Config", "", "admin_token"],
+  ["padded token", t => { t.Config[1][1] += " "; }, "ERROR", "Config", 2, "token"],
+  ["numeric token", t => { t.Config[2][1] = 1234567890123456; },
+    "ERROR", "Config", 3, "admin_token"],
+  ["short token", t => { t.Config[1][1] = "bingo"; }, "WARNING", "Config", 2, "token"],
+  ["shared token", t => { t.Config[2][1] = PLAYER_TOKEN; }, "ERROR", "Config", 3, "admin_token"],
+  ["duplicate key", t => t.Config.push(["token", "another-secret-0123456789"]),
+    "WARNING", "Config", 6, "token"],
+  ["unreadable start", t => { t.Config[3][1] = "01/10/2026"; },
+    "ERROR", "Config", 4, "event_start"],
+  ["reversed window", t => { t.Config[4][1] = "2026-01-09 10:00"; },
+    "ERROR", "Config", 5, "event_end"],
+  ["finished event", t => { t.Config[4][1] = "2026-01-11 10:00"; },
+    "WARNING", "Config", 5, "event_end"],
+  ["retired webhook", t => t.Config.push(["discord_webhook", "https://discord.invalid/hook"]),
+    "WARNING", "Config", 6, "discord_webhook"],
+  ["retired announce flag", t => t.Config.push(["announce_from_backend", true]),
+    "WARNING", "Config", 6, "announce_from_backend"]
+].forEach(([label, change, severity, sheetName, row, field]) => {
+  const found = findingsFor(change);
+  assert.deepStrictEqual(
+    found.map(f => [f.severity, f.sheet, f.row, f.field]),
+    [[severity, sheetName, row, field]],
+    label + ": " + JSON.stringify(found)
+  );
+  assert(found[0].problem && found[0].fix, label + " says what is wrong and how to fix it");
+});
+
+// A blank points or required_count is a documented default, not a mistake.
+assert.strictEqual(findingsFor(t => { t.Items[1][4] = ""; t.Items[1][5] = ""; }).length, 0);
+
+// One run reports problems across every tab, and none of the secrets on them.
+const broken = worldWith(t => {
+  t.Items[1][4] = "three";
+  t.Teams.push(["Pat", ""]);
+  t.Claims[1][3] = 995;
+  t.Claims[2][7] = "claim-a";
+  t.Config[1][1] = PLAYER_TOKEN + " ";
+  t.Config[3][1] = "not a date " + ADMIN_TOKEN;
+  t.Config.push(["discord_webhook", "https://discord.invalid/hook"]);
+});
+broken.context.validateEvent();
+const brokenReport = broken.rows("Validation");
+assert.strictEqual(brokenReport[1][0], "NOT READY: 6 error(s), 1 warning(s)");
+assert.deepStrictEqual(Array.from(new Set(brokenReport.slice(4).map(row => row[1]))),
+  ["Items", "Teams", "Claims", "Config"]);
+[PLAYER_TOKEN, ADMIN_TOKEN, "discord.invalid", "claim-a"].forEach(secret => {
+  assert(!JSON.stringify([brokenReport, broken.alerts, broken.logs]).includes(secret),
+    "the report must not repeat " + secret);
+});
+
+// A shorter report leaves nothing behind from a longer one.
+broken.tabs.get("Items").cells[1][4] = 3;
+broken.context.validateEvent();
+assert.strictEqual(broken.rows("Validation").length, brokenReport.length - 1);
+
+// More findings than the tab has rows still fit.
+const crowded = worldWith(t => {
+  for (let i = 0; i < 1100; i++) t.Teams.push(["Player " + i, ""]);
+});
+crowded.context.validateEvent();
+assert.strictEqual(crowded.rows("Validation").length, 1104);
+
+// An organizer's own Validation tab is not ours to overwrite.
+const taken = worldWith(t => { t.Validation = [["my notes"]]; });
+assert.throws(() => taken.context.validateEvent(), /holds something else/);
+assert.deepStrictEqual(taken.rows("Validation"), [["my notes"]]);
+
+// If the request path rejects something the report has no check for, it is still not ready.
+const drifted = worldWith();
+drifted.context.readTiles = () => { throw new Error("a newer rule"); };
+const driftedFindings = drifted.context.collectEventFindings(new Date());
+assert(driftedFindings.some(f => f.severity === "ERROR" && f.problem.includes("a newer rule")));
+
+// Leaderboard readiness.
+const derived = worldWith();
+assert.deepStrictEqual(
+  Array.from(derived.context.LEADERBOARD_FORMULA_CELLS).sort(),
+  Object.keys(leaderboardFormulas).sort(),
+  "every formula setupLeaderboard writes is checked"
+);
+delete derived.tabs.get("Leaderboard").formulas["5,2"];
+derived.tabs.get("Leaderboard").cells[25] = ["#REF!"];
+assert.deepStrictEqual(
+  Array.from(derived.context.collectEventFindings(new Date())).map(f => f.field), ["B5", "A26"]);
+derived.tabs.delete("Leaderboard");
+assert.strictEqual(derived.context.collectEventFindings(new Date())[0].sheet, "Leaderboard");
+assert(findingsFor(t => {
+  for (let i = 0; i < 20; i++) t.Teams.push(["Player " + i, "Squad " + i]);
+})[0].problem.includes("room for 20 teams"));
+
+// Starting a new event: history is archived, the live tabs are emptied, both tokens change.
+const history = ["Claims", "Attempts", "Audit"];
+const fresh = worldWith(t => t.Config.push(["token", "stale-duplicate-token-123"]));
+const historyBefore = history.map(name => fresh.rows(name));
+const itemsAndTeams = JSON.stringify([fresh.rows("Items"), fresh.rows("Teams")]);
+fresh.onSleep = () => {
+  assert.strictEqual(fresh.rows("Claims").length, 3, "nothing is cleared before the wait");
+  assert(!fresh.config("token").includes(PLAYER_TOKEN), "the old token is dead before the wait");
+};
+fresh.context.startNewEvent();
+history.forEach((name, index) => {
+  assert.deepStrictEqual(fresh.rows(name + " 2026-01-20 12.00.00"), historyBefore[index]);
+  assert.strictEqual(fresh.tabs.get(name).getLastRow(), 1, name + " keeps only its header");
+  assert.deepStrictEqual(fresh.rows(name)[0], historyBefore[index][0]);
+});
+assert.strictEqual(JSON.stringify([fresh.rows("Items"), fresh.rows("Teams")]), itemsAndTeams);
+assert.strictEqual(fresh.sleep.held, true, "the lock is held through the wait");
+assert(fresh.sleep.ms > fresh.context.LOCK_TIMEOUT_MS,
+  "a claim that checked the old token must give up on the lock before the reset releases it");
+assert.strictEqual(fresh.held, false, "the lock is released");
+const newTokens = fresh.config("token").concat(fresh.config("admin_token"));
+assert.strictEqual(newTokens.length, 3);
+assert.strictEqual(newTokens[0], newTokens[1], "a duplicate row cannot keep an old token");
+assert.notStrictEqual(newTokens[0], newTokens[2], "players do not receive the admin token");
+assert.notStrictEqual(newTokens[2], ADMIN_TOKEN, "the old admin token stops working");
+[PLAYER_TOKEN, ADMIN_TOKEN, "stale-duplicate-token-123"].concat(newTokens).forEach(token => {
+  assert(!JSON.stringify([fresh.logs, fresh.alerts]).includes(token), "tokens are never shown");
+});
+assert.deepStrictEqual([fresh.config("event_start"), fresh.config("event_end")], [[""], [""]]);
+Object.keys(leaderboardFormulas).forEach(cell => {
+  assert.strictEqual(fresh.tabs.get("Leaderboard").getRange(cell).getFormulas()[0][0],
+    leaderboardFormulas[cell], cell + " is refreshed");
+});
+
+// The emptied sheet takes a claim with the new token, on row 2, and refuses the old one.
+const claimWith = token => output(fresh.context.handleClaim({
+  token, rsn: "Jake", itemId: 4151, itemName: "Abyssal whip", claimId: "claim-a"
+}));
+assert.strictEqual(claimWith(PLAYER_TOKEN).error, "bad_token");
+const firstClaim = claimWith(newTokens[0]);
+assert.strictEqual(firstClaim.status, "claimed");
+assert(!firstClaim.replay, "an old claim id does not replay into the new event");
+assert.strictEqual(fresh.rows("Claims").length, 2);
+
+// Running it on an already empty sheet makes no archive tabs.
+const twice = worldWith(t => history.forEach(name => t[name].splice(1)));
+const twiceNames = twice.names();
+twice.context.startNewEvent();
+assert.deepStrictEqual(twice.names(), twiceNames);
+assert(twice.alerts[0].includes("no history to archive"));
+
+function assertUntouched(label, prepare, change) {
+  const world = worldWith(change);
+  prepare(world);
+  const before = world.snapshot();
+  let failure = null;
+  try {
+    world.context.startNewEvent();
+  } catch (err) {
+    failure = err;
+  }
+  assert.strictEqual(world.snapshot(), before, label + " leaves the event exactly as it was");
+  assert.strictEqual(world.held, false, label + " releases the lock");
+  return { world, failure };
+}
+
+[
+  ["cancelling", { button: "CANCEL", text: "NEW EVENT" }],
+  ["the wrong phrase", { button: "OK", text: "yes" }]
+].forEach(([label, answer]) => {
+  const { world, failure } = assertUntouched(label, w => { w.answer = answer; });
+  assert.strictEqual(failure, null);
+  assert.deepStrictEqual(world.alerts, ["Nothing was changed."]);
+});
+assert(/script lock/.test(
+  assertUntouched("a busy lock", w => { w.lockBusy = true; }).failure.message));
+assert(/Nothing was changed.*progress_after/.test(assertUntouched("a damaged schema", () => {},
+  t => t.Claims.forEach(row => row.splice(9, 0, ""))).failure.message));
+assert(/Archiving failed/.test(assertUntouched("a failed rename",
+  w => { w.failOn.setName = "Audit"; }).failure.message));
+assert(/does not match/.test(assertUntouched("an incomplete copy",
+  w => { w.failOn.truncateCopy = "Attempts"; }).failure.message));
+
+// A hand edit during the wait is not in the archive, so it must stop the clear.
+const edited = worldWith();
+edited.onSleep = () => { edited.tabs.get("Claims").cells[1][5] = "Sam"; };
+assert.throws(() => edited.context.startNewEvent(), /did not finish.*Run startNewEvent\(\) again/);
+assert.strictEqual(edited.rows("Claims").length, 3, "the edited row is kept");
+
+// A failure after the tokens change names the archives, keeps the window, and can be rerun.
+const interrupted = worldWith();
+interrupted.failOn.clear = "Attempts";
+assert.throws(() => interrupted.context.startNewEvent(), /history is safe in: Claims 2026/);
+assert.strictEqual(interrupted.held, false);
+assert.deepStrictEqual(interrupted.config("event_end"), ["2999-01-10 10:00"]);
+assert(!interrupted.config("token").includes(PLAYER_TOKEN));
+
+// Neither tool is reachable from the public web app.
+const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("function handleBoard"));
+["validateEvent", "startNewEvent", "resetEventLocked"].forEach(name => {
+  assert(!publicSource.includes(name), name + " must not be dispatched by doGet or doPost");
+  const world = worldWith();
+  const before = world.snapshot();
+  world.context.doGet({ parameter: { action: name } });
+  const answer = output(world.context.doPost({ postData: { contents: JSON.stringify({
+    action: name, token: "wrong", admin_token: ADMIN_TOKEN
+  }) } }));
+  assert.strictEqual(answer.error, "bad_token");
+  assert.strictEqual(world.snapshot(), before);
+  assert.strictEqual(world.prompts, 0);
+});
+
 console.log("Apps Script grouped-tile and security tests passed");
