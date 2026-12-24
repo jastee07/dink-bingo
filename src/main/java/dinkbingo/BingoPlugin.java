@@ -133,6 +133,13 @@ public class BingoPlugin extends Plugin {
      */
     private SystemStatus.Fetch fetchStateBeforeCheck = SystemStatus.Fetch.NOT_CHECKED;
 
+    /**
+     * The last event a board named. Kept through a logout, unlike the board, so an event that
+     * changed in the meantime is still noticed. Guarded by {@link #refreshStateLock}.
+     */
+    @Nullable
+    private String lastEventId;
+
     /** The backend's raw reason for the last refusal, or null. */
     @Nullable
     private volatile String lastBackendError;
@@ -337,6 +344,18 @@ public class BingoPlugin extends Plugin {
     private void applyOutcome(@Nullable BoardResult result, @Nullable Throwable error) {
         if (error == null && result != null && result.isSuccess()) {
             BingoBoard board = result.getBoard();
+            if (board.getEvent().differsFrom(lastEventId)) {
+                // The organizer started a new event on the same URL. Nothing concluded from
+                // the old one applies: resolved markers would block its drops, a claim still
+                // in flight belongs to it, and a leftover search would hide the new board.
+                log.debug("The backend is serving a different bingo event");
+                detector.reset();
+                panel.clearFilters();
+                panel.resetFreshness();
+            }
+            if (board.getEvent().getId() != null) {
+                lastEventId = board.getEvent().getId();
+            }
             currentBoard = board;
             boardLoaded = true;
             fetchState = SystemStatus.Fetch.LOADED;

@@ -38,6 +38,8 @@ with a reversible test tile separately when the change affects the Dink handoff.
   report. `SystemStatus` is an immutable snapshot of what the plugin already knows and
   `SystemCheck` turns it into rows; both are pure and free of Swing. Read-only by
   construction: `SystemStatus` carries no URL or token, so no row can put either on screen.
+- `EventInfo.java`: which event a board belongs to and the protocol version. `API_VERSION` here and
+  in `Code.gs` name the same messages; change them together.
 - `BoardFilter.java`, `BoardProgressFilter.java`, `BoardSort.java`: how the sidebar narrows and
   orders the rows. A view over the immutable board only; nothing here may affect claim
   eligibility or backend state.
@@ -146,6 +148,11 @@ authorization and a reversible test tile/team.
 - Reuse the same `claimId` across retries. One `claimId` names one logical operation, and its
   outcome must not change between attempts: accepted contributions replay from `Claims`,
   terminal rejections from `Attempts`.
+- A claim carries the `event_id` of the board it matched, and the backend refuses any other one.
+  `event_id` is public: never use a credential as one, and never return a Config value to players
+  without the credential check in `eventIdOf` or `publicConfigText`.
+- An older client must keep working with a newer backend, and the reverse. New fields are optional
+  on both sides; ending support for a version is `MIN_CLIENT_API_VERSION`, not a missing field.
 - Keep Apps Script mutations under `LockService.getScriptLock()`.
 - Never store event tokens, admin tokens, webhook URLs, or account hashes in Claims, Attempts,
   or Audit.

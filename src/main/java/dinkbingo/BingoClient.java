@@ -108,6 +108,13 @@ public class BingoClient {
                 log.warn("Bingo backend rejected board fetch: {}", res.getError());
                 return BoardResult.rejected(res.getError());
             }
+            String incompatible = EventInfo.incompatibility(
+                res.getApiVersion(), res.getMinClientApiVersion());
+            if (incompatible != null) {
+                log.warn("Bingo backend version {} cannot be used by this client: {}",
+                    res.getApiVersion(), incompatible);
+                return BoardResult.rejected(incompatible);
+            }
             if (res.getTiles() == null) {
                 log.debug("Board fetch returned no tiles and no error");
                 return BoardResult.unreachable();
@@ -139,7 +146,8 @@ public class BingoClient {
                     tile.getClaimedBy(), tile.getClaimedAt(), claimedItem
                 ));
             }
-            return BoardResult.of(new BingoBoard(res.getTeam(), tiles, res.isEventOpen()));
+            return BoardResult.of(new BingoBoard(res.getTeam(), tiles, res.isEventOpen(),
+                EventInfo.of(res.getEventId(), res.getEventName(), res.getApiVersion())));
         });
     }
 

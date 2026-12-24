@@ -33,6 +33,12 @@ final class BingoErrors {
         "the backend rejected the request, so nothing was claimed. "
             + "The Apps Script deployment is probably out of date.";
 
+    /** This plugin is older than the backend accepts. Sent by the backend, or decided here. */
+    static final String CLIENT_OUTDATED = "client_outdated";
+
+    /** The backend is older than this plugin works with. Only ever decided by this client. */
+    static final String BACKEND_OUTDATED = "backend_outdated";
+
     private enum Reason {
         BAD_TOKEN(
             "bad_token",
@@ -64,6 +70,18 @@ final class BingoErrors {
             "too many claims were sent under your name, so nothing was claimed. "
                 + "Tell the organizer, who may need to add this drop by hand."),
 
+        EVENT_CHANGED(
+            "event_changed",
+            "The organizer started a different event. Press Refresh.",
+            "that drop belongs to a different event, so nothing was claimed. "
+                + "The board is being refreshed."),
+
+        CLIENT_OUTDATED(
+            BingoErrors.CLIENT_OUTDATED,
+            "This plugin is too old for the event. Update it, then press Refresh.",
+            "this plugin is too old for the event, so nothing was claimed. Update it, and "
+                + "tell the organizer about this drop."),
+
         /**
          * A claim the backend could read and refused because the player name or the item id
          * was missing. The current deployment returns this for a null local player or a
@@ -83,6 +101,10 @@ final class BingoErrors {
          * <p>
          * {@code bad_request} is deliberately not one of them.
          */
+        BACKEND_OUTDATED(
+            BingoErrors.BACKEND_OUTDATED,
+            "The event's backend is too old for this plugin. Ask the organizer to update it.",
+            REQUEST_CLAIM, true),
         BAD_JSON("bad_json", REQUEST_BOARD, REQUEST_CLAIM, true),
         POST_REQUIRED("post_required", REQUEST_BOARD, REQUEST_CLAIM, true),
         UNKNOWN_ACTION("unknown_action", REQUEST_BOARD, REQUEST_CLAIM, true);
@@ -156,6 +178,11 @@ final class BingoErrors {
     /** Whether a backend reason means the backend was briefly busy and will likely recover. */
     static boolean isBusy(@Nullable String backendError) {
         return lookup(normalize(backendError)) == Reason.LOCK_TIMEOUT;
+    }
+
+    /** Whether the fix is to update this plugin rather than the deployment. */
+    static boolean isClientOutdated(@Nullable String backendError) {
+        return lookup(normalize(backendError)) == Reason.CLIENT_OUTDATED;
     }
 
     /** Whether a backend reason means the event token itself was refused. */

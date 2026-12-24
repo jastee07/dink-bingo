@@ -109,7 +109,7 @@ board fetch, so running it cannot claim a tile, change the board, or write to th
 | Backend URL | Whether one is set, parses, and uses HTTPS. The URL itself is never shown |
 | Backend | Whether the round trip works at all — a refusal still counts as reachable |
 | Event token | Whether the backend accepted it |
-| Backend version | Whether the deployment understands this client's requests |
+| Backend version | Whether the deployment and this plugin understand each other, and which one to update if not |
 | RuneScape name | The name the backend is asked about |
 | Team | The team the `Teams` tab resolved, or that your name is not on it |
 | Event | Open or closed |
@@ -144,7 +144,7 @@ Board order is the default, and every other order is a stable sort over it, so t
 same points stay in the order the organizer arranged them. The filters apply the same way in
 both board views, and they survive a refresh, so narrowing the list to one boss does not get
 thrown away every few minutes. Changing the **Backend URL** or **Event Token** is a different
-event, and clears them.
+event, and clears them. So does the organizer starting a new event on the same URL.
 
 When filters hide everything, the sidebar says so rather than showing an empty list, and the
 strip reads `Filters — on` even while it is folded away.
@@ -279,7 +279,8 @@ alone does not authorize board access or claims. It stops drive-by posts but not
 participant. The mitigations are visibility and reversibility:
 
 - Board lookup sends the player's RSN and event token to the organizer's Apps Script.
-- Contributions additionally send item id/name, loot source, and a random claim id.
+- Contributions additionally send item id/name, loot source, a random claim id, and the event id
+  the backend gave the board. Both requests carry the message version.
 - No RuneLite account hash is collected.
 - `Audit` stores only allowlisted operational fields; tokens and webhook URLs are redacted.
 - Request strings are stored as text. A loot source, claim id, item name, or RSN starting
@@ -315,8 +316,9 @@ See [SECURITY.md](SECURITY.md) for private vulnerability reporting and credentia
   warning. **Event Token** is a secret setting. The usual destination is the organizer's
   Apps Script `/exec` URL. The client accepts any configured HTTPS URL and allows plain HTTP
   on `localhost`, `127.0.0.1`, and `::1` for local development. A board POST sends the
-  `board` action, RSN, and event token. A claim POST sends RSN, event token, canonical item
-  ID, item name, loot source, and a random claim ID that stays the same on retries.
+  `board` action, RSN, event token, and message version. A claim POST sends RSN, event token,
+  message version, event ID, canonical item ID, item name, loot source, and a random claim ID
+  that stays the same on retries.
   [Settings and warning](src/main/java/dinkbingo/BingoConfig.java) ·
   [HTTP client](src/main/java/dinkbingo/BingoClient.java) ·
   [Request fields](src/main/java/dinkbingo/BingoResponses.java)

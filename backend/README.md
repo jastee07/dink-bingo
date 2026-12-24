@@ -13,8 +13,8 @@ and the final `claimed` contribution.
    `Items`, `Teams`, `Claims`, `Attempts`, `Audit`, `Config`, and `Leaderboard` tabs and generates a
    `token` and `admin_token`. Every `tile_id` column is formatted as plain text, so a tile id
    like `007` stays `007` instead of becoming `7` and no longer matching its `Items` row.
-   Re-running `setupSheet` later is safe: it never rewrites a header row and never touches a
-   tab that already has data.
+   Re-running `setupSheet` later is safe: it never rewrites a header row and never changes a
+   value that is already there. It only adds what is missing, such as a blank `event_id`.
 4. Fill in `Items` using
    `tile_id`, `tile_name`, `item_id`, `item_name`, `points`, `required_count`, `notes`.
    Each accepted item is a row. Alternatives share a tile id/name, points, and required count.
@@ -45,6 +45,9 @@ and the final `claimed` contribution.
    values use the spreadsheet timezone; ISO 8601 text must include `Z` or an explicit UTC
    offset. Start and end are inclusive, and invalid or reversed boundaries reject requests
    instead of opening the event.
+
+   Optionally set `event_name`, which players see in their **System check**. Leave the generated
+   `event_id` alone; see [Event identity and versions](#event-identity-and-versions).
 
    The backend does not post to Discord. Announcements come from each player's client through
    Dink, because only the client can screenshot the drop.
@@ -84,7 +87,7 @@ and the top of the tab say `READY` or `NOT READY`.
 | `Items` | Blank or malformed cells, repeated item ids, rows of one tile that disagree, more required items than options |
 | `Teams` | Repeated players, half-filled rows, team names that differ only in case or spacing |
 | `Claims` | Tiles, items, and teams that no longer exist, repeated contributions and claim ids |
-| `Config` | Missing, malformed, short, or shared tokens, unreadable or reversed event dates, retired settings |
+| `Config` | Missing, malformed, short, or shared tokens, a missing or unusable `event_id`, a token pasted into a row players can see, unreadable or reversed event dates, retired settings |
 | `Leaderboard` | Missing or broken formulas |
 
 An **error** makes requests fail or gives wrong results. A **warning** does not stop the event but
@@ -105,7 +108,7 @@ It then:
 1. Checks that the tabs and columns are intact, and stops if they are not.
 2. Copies `Claims`, `Attempts`, and `Audit` to tabs named like `Claims 2026-01-20 12.00.00`, and
    compares each copy with the original. A tab with no rows is skipped.
-3. Replaces `token` and `admin_token`.
+3. Replaces `token`, `admin_token`, and `event_id`, and blanks `event_name`.
 4. Waits about ten seconds, so a claim already in progress with the old token cannot reach the new
    event.
 5. Clears the rows of the three live tabs, keeping headers and formats.
@@ -119,7 +122,7 @@ the tokens each time.
 **Afterwards:**
 
 1. Update `Items` and `Teams`.
-2. Set `event_start` and `event_end`. While they are blank, the event is open to anyone who has
+2. Set `event_name`, `event_start`, and `event_end`. While the dates are blank, the event is open to anyone who has
    the new token.
 3. Run `validateEvent`.
 4. Send players the new `token` from `Config`. The `/exec` URL is the same and you do not need to
@@ -127,13 +130,38 @@ the tokens each time.
 
 Both functions work only from the Apps Script editor. The web app cannot reach them.
 
+## Event identity and versions
+
+`event_id` in `Config` names the event. It is generated for you, sent to every player with the
+board, and is not a credential. Each claim carries the id of the board it was matched against, and
+a claim for a different event is refused with `event_changed` and writes no `Claims` row. This is
+what keeps a delayed claim from one event out of the next one on the same Sheet.
+
+Use `startNewEvent` to change it. If you reuse a sheet by hand, or start a new event in a copy made
+with **File → Make a copy**, clear the `event_id` cell and run `setupSheet` to generate a new one.
+Do not change it during an event: claims from players who have not refreshed are then refused.
+
+Board responses also carry `apiVersion` and `minClientApiVersion`, so an outdated plugin or script
+is named as such instead of looking like a connection problem.
+
+| Plugin | Script | What happens |
+| --- | --- | --- |
+| Current | Current | Claims are tied to the event id |
+| Older (no version) | Current | Works. Claims are tied to the event token only |
+| Current | Older (no version) | Works. **System check** warns that the script is older |
+| Below `MIN_CLIENT_API_VERSION` | Any | Refused with `client_outdated`; the player is told to update |
+
+Both older pairings work, so you can deploy the script first and let players update when they can.
+There is no end date for this. If a later change makes old plugins unsafe, raising
+`MIN_CLIENT_API_VERSION` in `Code.gs` ends it.
+
 ## Endpoints
 
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `?action=ping` | Liveness check, no auth |
-| `POST` | body `{action:"board", token, rsn}` | The caller's team, remaining count, and every tile with its claim state |
-| `POST` | body `{token, rsn, itemId, itemName, source, claimId}` | Attempt a claim |
+| `POST` | body `{action:"board", token, rsn, apiVersion?}` | The event id, name, and version, the caller's team, remaining count, and every tile with its claim state |
+| `POST` | body `{token, rsn, itemId, itemName, source, claimId, eventId?, apiVersion?}` | Attempt a claim |
 | `POST` | body `{action:"unclaim", admin_token, team, tile_id, item_id?}` | Admin undo for one contributed item, or the whole tile when `item_id` is omitted |
 
 Claim responses: `progress`, `claimed`, `duplicate`, `not_on_board`, `not_on_team`,
@@ -279,17 +307,19 @@ For every existing sheet using the original one-item schema:
    `setupSheet` rather than by `upgradeGroupedTiles`. Only that combination left the tab's
    `tile_id` column unformatted, where a tile id with a leading zero is stored as a number.
    Re-running is safe and changes nothing else.
-5. Run `scrubLegacySensitiveData` if the sheet received pre-security-hardening claims.
-6. Replace both `token` and `admin_token` if that security scrub was needed.
-7. Give participants only the current player token.
-8. Delete the retired `account_hash` column from `Claims` if it is there. New rows are written by
+5. Confirm `Config` has an `event_id`. Both functions above fill it in when it is missing and
+   never replace one. Without it everything still works, but claims are not tied to an event.
+6. Run `scrubLegacySensitiveData` if the sheet received pre-security-hardening claims.
+7. Replace both `token` and `admin_token` if that security scrub was needed.
+8. Give participants only the current player token.
+9. Delete the retired `account_hash` column from `Claims` if it is there. New rows are written by
    position, so leaving it puts `progress_after` and `completed_tile` under the wrong headers.
-8. Delete the `announce_from_backend` and `discord_webhook` rows from `Config` if they are
+10. Delete the `announce_from_backend` and `discord_webhook` rows from `Config` if they are
    present. The backend no longer reads either one, and leaving a live webhook URL sitting in
    the sheet is a credential you are not using. Rotate that webhook in Discord if it was ever
    populated. Players who relied on backend announcements need Dink configured instead; see
    [`SETUP.md`](../SETUP.md).
-9. Deploy a new web-app version and update players to the threshold-capable plugin build
+11. Deploy a new web-app version and update players to the threshold-capable plugin build
    together.
    The `/exec` URL stays the same.
 
@@ -377,7 +407,7 @@ execution log. The attempted credential, the caller, and the request body are ne
 Check **Executions** in the Apps Script editor if players report `bad_token`; a burst there
 usually means the distributed event token no longer matches `Config`.
 
-Authenticated rejections — `bad_request`, `event_closed`, `not_on_team`, `not_on_board`, and
+Authenticated rejections — `bad_request`, `event_changed`, `event_closed`, `not_on_team`, `not_on_board`, and
 `duplicate` — are still audited, up to the claim cap below, because they come from someone who already holds the
 event token and are the rejections an organizer actually needs to investigate.
 

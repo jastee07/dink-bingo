@@ -223,6 +223,38 @@ class BingoClientTest {
         assertEquals("board", body.get("action").getAsString());
         assertEquals("secret-token", body.get("token").getAsString());
         assertEquals("Jake", body.get("rsn").getAsString());
+        assertEquals(EventInfo.API_VERSION, body.get("apiVersion").getAsInt());
+
+        // This response names no version, as one from an older deployment does not.
+        assertNull(board.getEvent().getId());
+        assertFalse(board.getEvent().isVersioned());
+    }
+
+    @Test
+    void readsTheEventTheBoardBelongsTo() throws Exception {
+        server.enqueue(json("{\"status\":\"ok\",\"apiVersion\":3,\"minClientApiVersion\":2,"
+            + "\"eventId\":\"event-one-0123\",\"eventName\":\"Winter\\nBingo\",\"tiles\":[]}"));
+
+        EventInfo event = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS).getBoard().getEvent();
+
+        assertEquals("event-one-0123", event.getId());
+        assertEquals("Winter Bingo", event.getName());
+        assertTrue(event.isVersioned());
+    }
+
+    /** A newer backend may load a board this client would misread, so its minimum is honoured. */
+    @Test
+    void refusesABackendThatNeedsANewerClient() throws Exception {
+        server.enqueue(json("{\"status\":\"ok\",\"apiVersion\":9,\"minClientApiVersion\":9,"
+            + "\"tiles\":[]}"));
+
+        BoardResult result = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS);
+
+        assertFalse(result.isSuccess());
+        assertEquals("client_outdated", result.getBackendError());
+        assertEquals("backend_outdated", EventInfo.incompatibility(1, 0));
+        assertNull(EventInfo.incompatibility(0, 0), "an unversioned backend is still supported");
+        assertNull(EventInfo.incompatibility(9, EventInfo.API_VERSION));
     }
 
     @Test

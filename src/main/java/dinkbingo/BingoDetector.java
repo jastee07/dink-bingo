@@ -191,6 +191,9 @@ public class BingoDetector {
         if (!shouldSubmit(itemId)) {
             return;
         }
+        // One snapshot, so the claim names the event whose board the drop was matched against
+        // even if a refresh replaces the board in between.
+        BingoBoard board = this.board;
         BingoTile tile = board.getByItemId().get(itemId);
         if (tile == null || !inFlight.add(itemId)) {
             return; // lost the race against another event for this exact item
@@ -203,6 +206,7 @@ public class BingoDetector {
         claim.setItemName(option != null ? option.getName() : String.valueOf(itemId));
         claim.setSource(source != null ? source : "");
         claim.setClaimId(UUID.randomUUID().toString());
+        claim.setEventId(board.getEvent().getId());
         long claimGeneration = generation.get();
 
         log.debug("Submitting bingo claim for {} ({}) from {}", claim.getItemName(), itemId, source);

@@ -28,11 +28,19 @@ public class BingoResponses {
         String action;
         String token;
         String rsn;
+        int apiVersion = EventInfo.API_VERSION;
     }
 
     @Data
     public static class BoardResponse {
         String status;
+        /** Zero from a backend that predates the number. */
+        int apiVersion;
+        int minClientApiVersion;
+        @Nullable
+        String eventId;
+        @Nullable
+        String eventName;
         @Nullable
         String team;
         int remaining;
@@ -88,6 +96,10 @@ public class BingoResponses {
         String itemName;
         String source;
         String claimId;
+        int apiVersion = EventInfo.API_VERSION;
+        /** The event the drop was matched against; null when the backend does not name one. */
+        @Nullable
+        String eventId;
     }
 
     @Data

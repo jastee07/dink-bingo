@@ -161,6 +161,51 @@ class BingoPluginLifecycleTest {
         verify(panel, times(2)).clearFilters();
     }
 
+    /** The organizer reused the Sheet, so the URL is the same and only the event id is new. */
+    @Test
+    void aBoardForADifferentEventStartsTheClientStateOver() throws Exception {
+        BingoBoard first = board("Team One", "event-one-0123");
+        BingoBoard next = board("Team One", "event-two-0123");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(first)),
+            CompletableFuture.completedFuture(BoardResult.of(first)),
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One"))),
+            CompletableFuture.completedFuture(BoardResult.of(next)));
+
+        plugin.startUp();
+        plugin.refreshBoard();
+        // A board that names no event proves nothing about which one it is.
+        plugin.refreshBoard();
+        verify(detector, never()).reset();
+        verify(panel, times(1)).clearFilters();
+
+        plugin.refreshBoard();
+
+        InOrder order = inOrder(detector, panel);
+        order.verify(detector).reset();
+        order.verify(panel).clearFilters();
+        order.verify(panel).resetFreshness();
+        order.verify(detector).setBoard(next);
+        order.verify(panel).markRefreshSucceeded();
+    }
+
+    /** Logging out clears the board, but not the memory of which event it was. */
+    @Test
+    void anEventThatChangedWhileLoggedOutIsStillNoticed() throws Exception {
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One", "event-one-0123"))),
+            CompletableFuture.completedFuture(BoardResult.of(board("Team One", "event-two-0123"))));
+        GameStateChanged loggedOut = new GameStateChanged();
+        loggedOut.setGameState(GameState.LOGIN_SCREEN);
+
+        plugin.startUp();
+        plugin.onGameStateChanged(loggedOut);
+        verify(panel, times(1)).clearFilters();
+        plugin.refreshBoard();
+
+        verify(panel, times(2)).clearFilters();
+    }
+
     /** Switching view or hiding completed tiles is not a new event, and keeps the filters. */
     @Test
     void aBoardPanelSettingChangeLeavesTheFiltersAlone() throws Exception {
@@ -906,6 +951,11 @@ class BingoPluginLifecycleTest {
             }
         }
         throw new AssertionError("No row named " + name);
+    }
+
+    private static BingoBoard board(String team, String eventId) {
+        return new BingoBoard(team, board(team).getTiles(), true,
+            EventInfo.of(eventId, "", EventInfo.API_VERSION));
     }
 
     private static BingoBoard board(String team) {

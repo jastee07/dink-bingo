@@ -64,6 +64,17 @@ var CLAIM_FREE_ATTEMPTS = 8;
 // such as "constructor", which would look like a claim that was already recorded.
 var CLAIM_ID_PATTERN = /^(?=.*-)[A-Za-z0-9][A-Za-z0-9-]{0,63}$/;
 
+// The version of the board and claim messages, and the oldest client version this script still
+// answers. Clients that predate the number send none and count as version 2. Raise the minimum
+// only when an old client would record something wrong; it stops every such player.
+var API_VERSION = 3;
+var MIN_CLIENT_API_VERSION = 2;
+var UNVERSIONED_CLIENT = 2;
+
+// Config values that are sent to players are plain text and bounded.
+var EVENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
+var EVENT_NAME_MAX_LENGTH = 60;
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
@@ -74,7 +85,7 @@ function doGet(e) {
     var action = params.action || 'board';
 
     if (action === 'ping') {
-      return json({ status: 'ok', version: 2 });
+      return json({ status: 'ok', version: API_VERSION });
     }
     if (action === 'board' || action === 'unclaim') {
       return json({ status: 'error', error: 'post_required' });
@@ -117,6 +128,7 @@ function handleBoard(params) {
     noteRejectedAuth('participant token');
     return json({ status: 'error', error: 'bad_token' });
   }
+  if (!clientSupported(params)) return json(clientOutdated());
 
   var rsn = normalizeRsn(params.rsn);
   var member = rosterMember(requireRoster(readRoster()), rsn);
@@ -149,6 +161,10 @@ function handleBoard(params) {
 
   return json({
     status: 'ok',
+    apiVersion: API_VERSION,
+    minClientApiVersion: MIN_CLIENT_API_VERSION,
+    eventId: eventIdOf(cfg),
+    eventName: publicConfigText(cfg, 'event_name', EVENT_NAME_MAX_LENGTH),
     team: team,
     remaining: team ? remaining : catalog.tiles.length,
     total: catalog.tiles.length,
@@ -173,6 +189,7 @@ function handleClaim(body) {
     noteRejectedAuth('participant token');
     return json({ status: 'error', error: 'bad_token' });
   }
+  if (!clientSupported(body)) return json(clientOutdated());
 
   var rsn = normalizeRsn(body.rsn);
   var itemId = parseInt(body.itemId, 10);
@@ -199,6 +216,12 @@ function handleClaim(body) {
   if (!claimIdUsable(body.claimId)) {
     audit(rsn, itemId, 'bad_request', body, 'claim_id is not letters, digits, and hyphens');
     return json({ status: 'error', error: 'bad_claim_id', retryable: false });
+  }
+  // Before the replay check, because a claim id from another event has no answer here. A client
+  // that predates event ids sends none and is bound by the event token alone.
+  if (body.eventId && body.eventId !== eventIdOf(cfg)) {
+    audit(rsn, itemId, 'event_changed', body, 'the claim belongs to a different event_id');
+    return json({ status: 'error', error: 'event_changed', retryable: false });
   }
 
   // Read Items and Teams before taking the lock. A full getDataRange() round trip is the slow
@@ -1152,7 +1175,7 @@ function auditLocked(rsn, itemId, result, payload, notes) {
  */
 function sanitizeAuditPayload(payload) {
   var input = payload || {};
-  var allowed = ['action', 'rsn', 'itemId', 'itemName', 'source', 'claimId',
+  var allowed = ['action', 'rsn', 'itemId', 'itemName', 'source', 'claimId', 'eventId',
     'team', 'tileId', 'tile_id', 'item_id'];
   var safe = {};
   for (var i = 0; i < allowed.length; i++) {
@@ -1180,6 +1203,46 @@ function normalizeRsn(rsn) {
 function tokenValid(cfg, token) {
   if (!cfg.token) return false; // fail closed if Config was damaged or incompletely created
   return String(token || '') === String(cfg.token);
+}
+
+function clientSupported(request) {
+  return (parseInt(request.apiVersion, 10) || UNVERSIONED_CLIENT) >= MIN_CLIENT_API_VERSION;
+}
+
+function clientOutdated() {
+  return {
+    status: 'error',
+    error: 'client_outdated',
+    retryable: false,
+    apiVersion: API_VERSION,
+    minClientApiVersion: MIN_CLIENT_API_VERSION
+  };
+}
+
+/**
+ * The id that ties claims to this event, or null when Config holds none that can be used.
+ *
+ * It is sent to every player, so a credential pasted into the wrong row is never returned.
+ */
+function eventIdOf(cfg) {
+  var id = cfg.event_id;
+  if (typeof id !== 'string' || !EVENT_ID_PATTERN.test(id) || isCredential(cfg, id)) return null;
+  return id;
+}
+
+/** A Config value that players are shown: one bounded line, and never a credential. */
+function publicConfigText(cfg, key, maxLength) {
+  var value = cfg[key];
+  if (typeof value !== 'string' && typeof value !== 'number') return '';
+  var text = String(value).replace(/[\u0000-\u001f\u007f-\u009f\s]+/g, ' ').trim();
+  return isCredential(cfg, text) ? '' : text.slice(0, maxLength).trim();
+}
+
+function isCredential(cfg, text) {
+  return !!text && [cfg.token, cfg.admin_token].some(function(secret) {
+    var value = String(secret == null ? '' : secret).trim();
+    return value !== '' && text.indexOf(value) !== -1;
+  });
 }
 
 function eventOpen(cfg, now) {
@@ -1248,6 +1311,9 @@ var FINDING_WARNING = 'WARNING';
 
 // The generated tokens are 36-character UUIDs. Anything much shorter was typed by hand.
 var MIN_TOKEN_LENGTH = 16;
+
+// Config rows whose values are sent to players. They must never hold a credential.
+var PUBLIC_CONFIG_KEYS = ['event_id', 'event_name'];
 
 // Config rows that older versions read. The webhook is a live credential nothing uses.
 var RETIRED_CONFIG_KEYS = ['discord_webhook', 'announce_from_backend'];
@@ -1614,7 +1680,8 @@ function claimsError(findings, row, field, problem, fix) {
 
 /** Report every Config problem without repeating any value, or any key it does not know. */
 function inspectConfig(table, now, findings) {
-  var known = ['token', 'admin_token', 'event_start', 'event_end'].concat(RETIRED_CONFIG_KEYS);
+  var known = ['token', 'admin_token', 'event_start', 'event_end'].concat(
+    PUBLIC_CONFIG_KEYS, RETIRED_CONFIG_KEYS);
   var entries = {};
   for (var r = 1; r < table.values.length; r++) {
     var key = String(table.values[r][0]).trim();
@@ -1635,6 +1702,9 @@ function inspectConfig(table, now, findings) {
       'admin_token is the same as token, so every player can remove claims.',
       'Replace admin_token with a different value.');
   }
+
+  inspectEventId(entries, findings);
+  inspectPublicText(entries, 'event_name', EVENT_NAME_MAX_LENGTH, findings);
 
   var start = inspectBoundary(entries.event_start, 'event_start', findings);
   var end = inspectBoundary(entries.event_end, 'event_end', findings);
@@ -1674,6 +1744,59 @@ function inspectToken(entry, key, findings) {
     addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entry.row, key,
       key + ' is short enough to guess.', 'Replace it with a new UUID.');
   }
+}
+
+/** The Config credentials in the shape the request path reads them. */
+function configCredentials(entries) {
+  return {
+    token: entries.token && entries.token.value,
+    admin_token: entries.admin_token && entries.admin_token.value
+  };
+}
+
+function inspectEventId(entries, findings) {
+  var entry = entries.event_id;
+  if (!entry || String(entry.value).trim() === '') {
+    addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entry ? entry.row : '', 'event_id',
+      'event_id is missing, so players cannot tell this event from another one.',
+      'Run setupSheet() to fill it in.');
+    return;
+  }
+  var cfg = configCredentials(entries);
+  if (isCredential(cfg, String(entry.value))) {
+    publicCredential(entry, 'event_id', findings);
+    return;
+  }
+  cfg.event_id = entry.value;
+  if (!eventIdOf(cfg)) {
+    addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entry.row, 'event_id',
+      'event_id is not 8 to 64 letters, digits, and hyphens stored as text, so it is ignored.',
+      'Clear the cell and run setupSheet() to generate one.');
+  }
+}
+
+/** Check a value that players are shown. A blank one is allowed. */
+function inspectPublicText(entries, key, maxLength, findings) {
+  var entry = entries[key];
+  if (!entry || entry.value === '' || entry.value == null) return;
+  var cfg = configCredentials(entries);
+  if (isCredential(cfg, String(entry.value))) {
+    publicCredential(entry, key, findings);
+    return;
+  }
+  cfg[key] = entry.value;
+  if (publicConfigText(cfg, key, maxLength) !== String(entry.value).trim()) {
+    addFinding(findings, FINDING_WARNING, SHEET_CONFIG, entry.row, key,
+      key + ' is not one line of text of at most ' + maxLength +
+      ' characters, so players see it shortened or not at all.',
+      'Shorten it, and format the cell as plain text if Sheets turned it into a date.');
+  }
+}
+
+function publicCredential(entry, key, findings) {
+  addFinding(findings, FINDING_ERROR, SHEET_CONFIG, entry.row, key,
+    key + ' contains one of the tokens. Players are shown this value, so it is not sent.',
+    'Replace it with something that is not a credential.');
 }
 
 function inspectBoundary(entry, key, findings) {
@@ -1771,7 +1894,8 @@ var RESET_DRAIN_MS = LOCK_TIMEOUT_MS + 5000;
  * Archive the finished event and leave the sheet empty for the next one.
  *
  * Claims, Attempts, and Audit are copied to dated tabs, checked against the originals, and
- * only then cleared. Both tokens are replaced and the event window is blanked. Items and Teams
+ * only then cleared. Both tokens and the event id are replaced, and the event name and window are
+ * blanked. Items and Teams
  * are left alone. Run from the Apps Script editor; the confirmation opens in the spreadsheet.
  */
 function startNewEvent() {
@@ -1779,8 +1903,8 @@ function startNewEvent() {
   // Before the lock: Apps Script drops locks while a dialog is open.
   var answer = ui.prompt('Start a new event?',
     'This copies Claims, Attempts, and Audit to dated archive tabs and clears the live ones, ' +
-    'replaces both tokens so every player is disconnected, and blanks event_start and ' +
-    'event_end. Items and Teams are not changed.\n\nType ' + NEW_EVENT_PHRASE + ' to continue.',
+    'replaces both tokens and event_id so every player is disconnected, and blanks ' +
+    'event_name, event_start, and event_end. Items and Teams are not changed.\n\nType ' + NEW_EVENT_PHRASE + ' to continue.',
     ui.ButtonSet.OK_CANCEL);
   if (answer.getSelectedButton() !== ui.Button.OK ||
       String(answer.getResponseText()).trim().toUpperCase() !== NEW_EVENT_PHRASE) {
@@ -1805,7 +1929,7 @@ function startNewEvent() {
     (result.leaderboardReady ? '' :
       '\n\nThe Leaderboard could not be refreshed. Run refreshLeaderboard().') +
     '\n\nNext:\n1. Update Items and Teams.\n' +
-    '2. Set event_start and event_end in Config. While they are blank the event is open.\n' +
+    '2. Set event_name, event_start, and event_end in Config. While the dates are blank the event is open.\n' +
     '3. Run validateEvent().\n' +
     '4. Send players the new token from Config. The /exec URL has not changed.');
 }
@@ -1828,6 +1952,9 @@ function resetEventLocked(now) {
     var cfg = tables[SHEET_CONFIG].sheet;
     setConfigValue(cfg, 'token', Utilities.getUuid());
     setConfigValue(cfg, 'admin_token', Utilities.getUuid());
+    // With the tokens, so no claim is ever checked against a new token and the old event.
+    setConfigValue(cfg, 'event_id', Utilities.getUuid());
+    setConfigValue(cfg, 'event_name', '');
     SpreadsheetApp.flush();
     Utilities.sleep(RESET_DRAIN_MS);
 
@@ -1912,6 +2039,37 @@ function setConfigValue(sh, key, value) {
   if (!found) sh.appendRow([key, value]);
 }
 
+/**
+ * Add the Config rows this version introduced, leaving every value that is already there.
+ *
+ * An event_id is generated only when the cell is blank: replacing one mid-event would make
+ * every connected player's claims belong to a different event.
+ */
+function ensureEventMetadata(sh) {
+  var defaults = { event_id: Utilities.getUuid(), event_name: '' };
+  for (var key in defaults) {
+    var row = configRow(sh, key);
+    if (!row) {
+      sh.appendRow([key, '']);
+      row = configRow(sh, key);
+    }
+    var cell = sh.getRange(row, 2);
+    if (String(cell.getValue()).trim() !== '') continue;
+    // Text, so Sheets does not turn a name such as "2026-01" into a date.
+    cell.setNumberFormat('@');
+    if (defaults[key] !== '') cell.setValue(defaults[key]);
+  }
+}
+
+/** The last row holding this key, which is the one readConfig uses, or 0. */
+function configRow(sh, key) {
+  var values = sh.getDataRange().getValues();
+  for (var r = values.length - 1; r >= 1; r--) {
+    if (String(values[r][0]).trim() === key) return r + 1;
+  }
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // one-time setup
 // ---------------------------------------------------------------------------
@@ -1934,6 +2092,7 @@ function setupSheet() {
     cfg.appendRow(['event_start', '']);
     cfg.appendRow(['event_end', '']);
   }
+  ensureEventMetadata(cfg);
 
   var items = tabs[SHEET_ITEMS];
   if (items.getLastRow() <= 1) {
@@ -2039,6 +2198,7 @@ function upgradeGroupedTiles() {
     // Terminal-rejection ledger. Without it a retry after a lost response is re-evaluated
     // against current state and can return a different answer for the same claim id.
     formatTileIdColumn(ensureTab(SpreadsheetApp.getActiveSpreadsheet(), SHEET_ATTEMPTS));
+    ensureEventMetadata(sheet(SHEET_CONFIG));
 
     SpreadsheetApp.flush();
     setupLeaderboard(sheet(SHEET_LEADERBOARD));
@@ -2047,7 +2207,7 @@ function upgradeGroupedTiles() {
   }
 
   SpreadsheetApp.getUi().alert(
-    'The Attempts ledger is ready. ' +
+    'The Attempts ledger and the event id are ready. ' +
     'Grouped-tile threshold columns were added and existing rows remain one-of-one tiles. ' +
     'Assign the same tile_id, tile_name, points, and required_count to alternative Items rows, ' +
     'then deploy a new version.'

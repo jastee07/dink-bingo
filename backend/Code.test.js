@@ -2020,6 +2020,7 @@ function organizerWorld(tabs) {
 
 const PLAYER_TOKEN = "player-secret-0123456789";
 const ADMIN_TOKEN = "admin-secret-0123456789";
+const EVENT_ID = "event-one-0123";
 const claimedOn = new Date("2026-01-10T15:00:00Z");
 
 function eventTabs() {
@@ -2044,7 +2045,8 @@ function eventTabs() {
     ],
     Config: [
       ["key", "value"], ["token", PLAYER_TOKEN], ["admin_token", ADMIN_TOKEN],
-      ["event_start", "2026-01-10 10:00"], ["event_end", "2999-01-10 10:00"]
+      ["event_start", "2026-01-10 10:00"], ["event_end", "2999-01-10 10:00"],
+      ["event_id", EVENT_ID]
     ]
   };
 }
@@ -2113,7 +2115,7 @@ assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no eve
   ["short token", t => { t.Config[1][1] = "bingo"; }, "WARNING", "Config", 2, "token"],
   ["shared token", t => { t.Config[2][1] = PLAYER_TOKEN; }, "ERROR", "Config", 3, "admin_token"],
   ["duplicate key", t => t.Config.push(["token", "another-secret-0123456789"]),
-    "WARNING", "Config", 6, "token"],
+    "WARNING", "Config", 7, "token"],
   ["unreadable start", t => { t.Config[3][1] = "01/10/2026"; },
     "ERROR", "Config", 4, "event_start"],
   ["reversed window", t => { t.Config[4][1] = "2026-01-09 10:00"; },
@@ -2121,9 +2123,20 @@ assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no eve
   ["finished event", t => { t.Config[4][1] = "2026-01-11 10:00"; },
     "WARNING", "Config", 5, "event_end"],
   ["retired webhook", t => t.Config.push(["discord_webhook", "https://discord.invalid/hook"]),
-    "WARNING", "Config", 6, "discord_webhook"],
+    "WARNING", "Config", 7, "discord_webhook"],
+  ["missing event id", t => t.Config.pop(), "WARNING", "Config", "", "event_id"],
+  ["blank event id", t => { t.Config[5][1] = ""; }, "WARNING", "Config", 6, "event_id"],
+  ["malformed event id", t => { t.Config[5][1] = "event one!"; }, "ERROR", "Config", 6, "event_id"],
+  ["admin token as event id", t => { t.Config[5][1] = ADMIN_TOKEN; },
+    "ERROR", "Config", 6, "event_id"],
+  ["token in the event name", t => t.Config.push(["event_name", "Join with " + PLAYER_TOKEN]),
+    "ERROR", "Config", 7, "event_name"],
+  ["oversized event name", t => t.Config.push(["event_name", "x".repeat(61)]),
+    "WARNING", "Config", 7, "event_name"],
+  ["event name read as a date", t => t.Config.push(["event_name", claimedOn]),
+    "WARNING", "Config", 7, "event_name"],
   ["retired announce flag", t => t.Config.push(["announce_from_backend", true]),
-    "WARNING", "Config", 6, "announce_from_backend"]
+    "WARNING", "Config", 7, "announce_from_backend"]
 ].forEach(([label, change, severity, sheetName, row, field]) => {
   const found = findingsFor(change);
   assert.deepStrictEqual(
@@ -2217,6 +2230,10 @@ assert.strictEqual(fresh.sleep.held, true, "the lock is held through the wait");
 assert(fresh.sleep.ms > fresh.context.LOCK_TIMEOUT_MS,
   "a claim that checked the old token must give up on the lock before the reset releases it");
 assert.strictEqual(fresh.held, false, "the lock is released");
+assert.notStrictEqual(fresh.config("event_id")[0], EVENT_ID, "a new event has a new id");
+assert(!fresh.config("token").concat(fresh.config("admin_token"))
+  .includes(fresh.config("event_id")[0]), "the event id is not a credential");
+assert.deepStrictEqual(fresh.config("event_name"), [""], "the old name is not carried over");
 const newTokens = fresh.config("token").concat(fresh.config("admin_token"));
 assert.strictEqual(newTokens.length, 3);
 assert.strictEqual(newTokens[0], newTokens[1], "a duplicate row cannot keep an old token");
@@ -2240,6 +2257,17 @@ const firstClaim = claimWith(newTokens[0]);
 assert.strictEqual(firstClaim.status, "claimed");
 assert(!firstClaim.replay, "an old claim id does not replay into the new event");
 assert.strictEqual(fresh.rows("Claims").length, 2);
+
+// Even with the new token, a claim held over from the old event is refused.
+const carriedOver = output(fresh.context.handleClaim({
+  token: newTokens[0], rsn: "Sam", itemId: 26807, claimId: "claim-old", eventId: EVENT_ID
+}));
+assert.deepStrictEqual(carriedOver, { status: "error", error: "event_changed", retryable: false });
+assert.strictEqual(fresh.rows("Claims").length, 2, "an old event's claim adds no row");
+assert.strictEqual(output(fresh.context.handleClaim({
+  token: newTokens[0], rsn: "Sam", itemId: 26807, claimId: "claim-new",
+  eventId: fresh.config("event_id")[0]
+})).status, "progress");
 
 // Running it on an already empty sheet makes no archive tabs.
 const twice = worldWith(t => history.forEach(name => t[name].splice(1)));
@@ -2293,6 +2321,76 @@ assert.throws(() => interrupted.context.startNewEvent(), /history is safe in: Cl
 assert.strictEqual(interrupted.held, false);
 assert.deepStrictEqual(interrupted.config("event_end"), ["2999-01-10 10:00"]);
 assert(!interrupted.config("token").includes(PLAYER_TOKEN));
+
+// ---------------------------------------------------------------------------
+// Event identity and version negotiation (#51).
+// ---------------------------------------------------------------------------
+
+const boardOf = (world, request) => output(world.context.handleBoard(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Jake" }, request)));
+const claimTo = (world, request) => output(world.context.handleClaim(
+  Object.assign({ token: PLAYER_TOKEN, rsn: "Alex", itemId: 4151, claimId: "claim-n" }, request)));
+
+const named = worldWith(t => t.Config.push(["event_name", "  Winter\n Bingo "]));
+const namedBoard = boardOf(named, { apiVersion: 3 });
+assert.strictEqual(namedBoard.eventId, EVENT_ID);
+assert.strictEqual(namedBoard.eventName, "Winter Bingo");
+assert.strictEqual(namedBoard.apiVersion, named.context.API_VERSION);
+assert.strictEqual(namedBoard.minClientApiVersion, named.context.MIN_CLIENT_API_VERSION);
+assert.strictEqual(boardOf(named).eventId, EVENT_ID, "the id is stable, and old clients still load");
+
+// A credential pasted into a row players are shown is withheld.
+const leaky = worldWith(t => {
+  t.Config[5][1] = ADMIN_TOKEN;
+  t.Config.push(["event_name", "admin is " + ADMIN_TOKEN]);
+});
+const leakyBoard = boardOf(leaky);
+assert.strictEqual(leakyBoard.eventId, null);
+assert.strictEqual(leakyBoard.eventName, "");
+assert(!JSON.stringify(leakyBoard).includes(ADMIN_TOKEN));
+
+// An unusable id cannot confirm a claim that names one, but a legacy client still claims.
+assert.strictEqual(claimTo(leaky, { eventId: EVENT_ID }).error, "event_changed");
+assert.strictEqual(claimTo(leaky).status, "claimed");
+
+// The mismatch is audited, adds no claim, and is not recorded as the claim id's answer.
+const mismatched = worldWith();
+assert.strictEqual(claimTo(mismatched, { eventId: "event-two-0123" }).error, "event_changed");
+assert.strictEqual(mismatched.rows("Claims").length, 3);
+assert.strictEqual(mismatched.rows("Attempts").length, 2);
+assert.strictEqual(mismatched.rows("Audit")[2][3], "event_changed");
+assert.strictEqual(claimTo(mismatched, { eventId: EVENT_ID }).status, "claimed");
+assert.strictEqual(claimTo(mismatched, { eventId: EVENT_ID }).replay, true);
+
+// Raising the minimum turns older clients away by name, on both requests and after the token.
+const strict = worldWith();
+strict.context.MIN_CLIENT_API_VERSION = 3;
+[boardOf(strict), claimTo(strict), claimTo(strict, { apiVersion: 2 })].forEach(answer => {
+  assert.strictEqual(answer.error, "client_outdated");
+  assert.strictEqual(answer.minClientApiVersion, 3);
+});
+assert.strictEqual(boardOf(strict, { token: "wrong" }).error, "bad_token");
+assert.strictEqual(boardOf(strict, { apiVersion: 3 }).status, "ok");
+assert.strictEqual(strict.rows("Claims").length, 3);
+
+// The setup and upgrade helpers fill in what is missing and nothing else.
+["setupSheet", "upgradeGroupedTiles"].forEach(helper => {
+  const old = worldWith(t => t.Config.pop());
+  // The workbook stub has no whole-column ranges, which only the formatting steps use.
+  const items = old.tabs.get("Items"), claims = old.tabs.get("Claims");
+  [items, claims].forEach(sh => {
+    const real = sh.getRange;
+    sh.getRange = (a, ...rest) => /^[A-Z]:[A-Z]$/.test(a) ?
+      { setNumberFormat() {} } : real(a, ...rest);
+  });
+  old.context[helper]();
+  const generated = old.config("event_id")[0];
+  assert(old.context.EVENT_ID_PATTERN.test(generated), helper + " generates an id");
+  assert.strictEqual(old.config("token")[0], PLAYER_TOKEN, helper + " leaves the token alone");
+  assert.strictEqual(old.held, false);
+  old.context[helper]();
+  assert.deepStrictEqual(old.config("event_id"), [generated], helper + " keeps an existing id");
+});
 
 // Neither tool is reachable from the public web app.
 const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("function handleBoard"));

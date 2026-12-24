@@ -140,7 +140,8 @@ Keep `admin_token` and the editable Sheet URL to yourself.
 ### Reusing the sheet for another event
 
 Run `startNewEvent` from the Apps Script editor. It archives `Claims`, `Attempts`, and `Audit` to
-dated tabs, clears the live ones, replaces both tokens, and blanks the event dates. Every player is
+dated tabs, clears the live ones, replaces both tokens and the event id, and blanks the event name
+and dates. Every player is
 disconnected until you send them the new `token`; the `/exec` URL does not change. Read
 [Starting a new event](backend/README.md#starting-a-new-event) first, especially if you want to keep
 the final leaderboard.
@@ -175,7 +176,7 @@ the final leaderboard.
    or completion, or leave only what can still be claimed. **Clear filters** puts it all back.
    These controls change the rows on screen and nothing else: a tile filtered out of the list
    is still claimed normally when it drops. They stay put across refreshes, and reset when the
-   organizer moves you to a different backend or token.
+   organizer moves you to a different backend or token, or starts a new event.
 
 Nothing else is needed. You don't pick your team, you don't enter item ids, and you don't have
 to remember to do anything when a drop lands.
@@ -193,10 +194,10 @@ one link in that chain.
 | Backend URL | Set, parses, and uses HTTPS | Blank, mistyped, or an `http://` link |
 | Backend | The round trip works | No response at all — this one really is network or URL |
 | Event token | The backend accepted it | The organizer rotated `token` on the `Config` tab |
-| Backend version | The deployment understands this client | The Apps Script is on an old copy of `Code.gs` and needs re-deploying |
+| Backend version | The deployment and this plugin understand each other | The Apps Script is on an old copy of `Code.gs` and needs re-deploying, or the plugin needs updating. The row says which |
 | RuneScape name | The name the backend is asked about | Not logged in yet |
 | Team | Resolved from the `Teams` tab | Your name is missing from it, or spelled differently |
-| Event | Open | Closed, so no drop will be claimed |
+| Event | Open, with the organizer's event name | Closed, so no drop will be claimed |
 | Board | Loaded and live | On screen but no longer refreshing |
 | Claim detection | Drops are being submitted | Suspended after the backend refused a refresh (a busy backend does not suspend it) |
 | Dink | Installed and switched on | Missing or off — tiles still count, but nothing is announced |
@@ -330,6 +331,9 @@ for it, which is faster than matching a symptom below. The table stays as the re
 | Chat says "could not use that claim id" | The backend refused the id's format. The plugin's own ids are always valid, so tell the organizer if it repeats. |
 | Chat says "that claim id was already used" | One claim id was reused for a different drop. The backend refuses to replay another player's outcome. Harmless once; report it if it repeats. |
 | Chat says "missing a player name or item id" | The claim had no RSN, or the item id was not a number, so nothing was recorded. This is not an out-of-date deployment. Log in, wait for the world to finish loading, and get the drop again. |
+| Chat says "that drop belongs to a different event" | The organizer started a new event after your board last loaded. The drop was not recorded. The board refreshes by itself. |
+| Panel or chat says "this plugin is too old" | The organizer's backend needs a newer version. Update the plugin, and tell the organizer about the drop so they can add it. |
+| Panel says "the event's backend is too old" | The organizer needs to update the Apps Script and deploy a new version. |
 | Chat says "couldn't reach the backend" | No response arrived at all, so nothing was recorded. The same item is submitted again if you get another. |
 | Panel says "Backend error: Claims row N ..." | A `Claims` row credits a tile or item that `Items` no longer lists, usually a manual edit or a mid-event rename. The `Leaderboard` tab's **Claims integrity** cell shows the same thing. Restore the tile/option in `Items`, or remove the row with admin unclaim. Board loads and claims both fail until it is fixed. |
 

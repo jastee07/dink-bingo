@@ -35,7 +35,8 @@ class BingoErrorsTest {
 
         // Whatever the reason, the player is told plainly that the drop did not count.
         for (String code : new String[] {"bad_token", "lock_timeout", "claim_id_conflict",
-            "bad_claim_id", "rate_limited", "bad_json", "bad_request", "post_required", "unknown_action"}) {
+            "bad_claim_id", "rate_limited", "event_changed", "client_outdated", "backend_outdated",
+            "bad_json", "bad_request", "post_required", "unknown_action"}) {
             String message = BingoErrors.describeClaimError(code);
             assertTrue(message.startsWith("Bingo: "), code + " must read like every other line");
             assertTrue(message.contains("nothing was claimed"),

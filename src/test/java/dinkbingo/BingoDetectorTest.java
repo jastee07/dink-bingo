@@ -474,6 +474,17 @@ class BingoDetectorTest {
         verify(bingoClient, times(2)).submitClaim(any());
     }
 
+    @Test
+    void aClaimNamesTheEventItsBoardCameFrom() {
+        detector.setBoard(new BingoBoard("Team One",
+            Collections.singletonList(open(WHIP, "Abyssal whip")), true,
+            EventInfo.of("event-one-0123", "", EventInfo.API_VERSION)));
+
+        detector.onLoot(loot(WHIP, 1), "Abyssal demon");
+
+        assertEquals("event-one-0123", captureClaim().getEventId());
+    }
+
     // ------------------------------------------------------------------
 
     private ClaimRequest captureClaim() {
