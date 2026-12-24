@@ -98,7 +98,10 @@ public class DropPictures {
         }
     }
 
-    /** A logout or shutdown leaves these claims undecided. */
+    /**
+     * The plugin is stopping with these claims undecided. RuneLite saves nothing on the login
+     * screen, so after a logout this only frees them: the claims are kept, their pictures are not.
+     */
     public void saveAll() {
         ArrayList<String> ids;
         synchronized (this) {

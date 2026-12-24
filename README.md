@@ -144,7 +144,8 @@ A retry is always the same claim, so a drop the sheet already recorded is never 
   when it is told to announce something and cannot be given an earlier one. The plugin therefore also
   takes one at the drop and, if the claim has to wait, saves it on your computer in RuneLite's
   screenshots folder under `Bingo drops`. It is not sent anywhere; show it to the organizer if they
-  ask. Turning off **Send Screenshot** turns this off too.
+  ask. Turning off **Send Screenshot** turns this off too, and logging out within a few seconds of the
+  drop can lose the picture, though not the claim.
 - Up to 25 claims are kept. RuneLite writes its settings to disk periodically and when it closes, so
   a crash right after a drop can still lose it.
 - With a backend too old to identify its events, claims are kept only until RuneLite closes.
