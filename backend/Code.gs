@@ -14,8 +14,8 @@
  *
  * Run `setupSheet()` once from the editor to create the tabs.
  * `validateEvent()` checks the configuration and `startNewEvent()` archives a finished event;
- * both run from the editor only. `importBoard()` replaces Items from CSV or JSON, and also has an
- * entry in the spreadsheet's Bingo menu.
+ * both run from the editor only. `importBoard()` replaces Items from CSV or JSON and
+ * `correctClaims()` removes claims; both are also in the spreadsheet's Bingo menu.
  */
 
 var SHEET_ITEMS = 'Items';
@@ -394,20 +394,8 @@ function handleUnclaim(params) {
   }
 
   try {
-    var sh = sheet(SHEET_CLAIMS);
-    var values = textValues(sh.getDataRange().getValues());
-    var columns = requireColumns(values[0], SHEET_CLAIMS, ['team', 'tile_id', 'item_id']);
-    var removed = 0;
-    for (var r = values.length - 1; r >= 1; r--) {
-      var rowItemId = parseInt(values[r][columns.item_id], 10);
-      if (String(values[r][columns.team]).trim() === team &&
-          String(values[r][columns.tile_id]).trim() === tileId &&
-          (requestedItemId == null || rowItemId === requestedItemId)) {
-        sh.deleteRow(r + 1);
-        removed++;
-      }
-    }
-    if (!removed) {
+    var plan = planUnclaim(team, tileId, requestedItemId);
+    if (!plan.removing.length) {
       return json({
         status: 'not_claimed',
         team: team,
@@ -415,30 +403,107 @@ function handleUnclaim(params) {
         itemId: requestedItemId
       });
     }
-
-    SpreadsheetApp.flush();
-    var catalog = readTiles();
-    var tile = catalog.byTileId[tileMapKey(tileId)];
-    // Deliberately unvalidated. Admin unclaim is how an organizer removes an orphaned or
-    // mistyped contribution, so it has to keep working while other Claims rows still fail
-    // validation. The requested rows are already deleted above; this only recomputes state.
-    var claims = readClaims();
-    var state = getClaimState(claims, team, tileId);
-    auditLocked('ADMIN', requestedItemId, 'unclaimed', params,
-      'team ' + team + ', tile ' + tileId + ', removed ' + removed);
-    return json({
-      status: 'unclaimed',
-      team: team,
-      tileId: tileId,
-      itemId: requestedItemId,
-      removed: removed,
-      progress: state.contributions.length,
-      required: tile ? tile.required : 0,
-      complete: tile ? tileComplete(tile, state) : false
-    });
+    return json(unclaimLocked(plan, 'ADMIN', params));
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Work out what removing one item, or the whole tile when itemId is null, would do. Reads only.
+ *
+ * Deliberately does not validate Claims or Items. Unclaim is how an organizer removes an
+ * orphaned or mistyped contribution, so it has to keep working while rows fail validation.
+ */
+function planUnclaim(team, tileId, itemId) {
+  var sh = sheet(SHEET_CLAIMS);
+  var values = textValues(sh.getDataRange().getValues());
+  var columns = requireColumns(values[0], SHEET_CLAIMS, ['team', 'tile_id', 'item_id']);
+  var tile = null;
+  try {
+    tile = readTiles().byTileId[tileMapKey(tileId)] || null;
+  } catch (err) {
+    // Only the reported threshold depends on Items.
+  }
+
+  var plan = {
+    sheet: sh, values: values, columns: columns, team: team, tileId: tileId, itemId: itemId,
+    tile: tile, required: tile ? tile.required : 0, removing: [], before: 0, after: 0
+  };
+  var held = {};
+  var kept = {};
+  for (var r = 1; r < values.length; r++) {
+    if (String(values[r][columns.team]).trim() !== team ||
+        String(values[r][columns.tile_id]).trim() !== tileId) continue;
+    var rowItemId = parseInt(values[r][columns.item_id], 10);
+    var remove = itemId == null || rowItemId === itemId;
+    if (remove) plan.removing.push({ row: r + 1, cells: values[r] });
+    if (isNaN(rowItemId)) continue;
+    if (!held[rowItemId]) plan.before++;
+    held[rowItemId] = true;
+    if (!remove && !kept[rowItemId]) {
+      kept[rowItemId] = true;
+      plan.after++;
+    }
+  }
+  return plan;
+}
+
+/** Remove the planned rows and audit it. The caller holds the lock it made the plan under. */
+function unclaimLocked(plan, actor, payload) {
+  var deleted = [];
+  try {
+    // Bottom up, so each deletion leaves the row numbers above it alone.
+    for (var i = plan.removing.length - 1; i >= 0; i--) {
+      plan.sheet.deleteRow(plan.removing[i].row);
+      deleted.unshift(plan.removing[i]);
+    }
+    SpreadsheetApp.flush();
+  } catch (err) {
+    restoreClaims(plan, deleted, err);
+  }
+
+  auditLocked(actor, plan.itemId, 'unclaimed', payload,
+    'team ' + plan.team + ', tile ' + plan.tileId + ', removed ' + plan.removing.length +
+    ', progress ' + plan.after + '/' + (plan.required || '?'));
+  return {
+    status: 'unclaimed',
+    team: plan.team,
+    tileId: plan.tileId,
+    itemId: plan.itemId,
+    removed: plan.removing.length,
+    progress: plan.after,
+    required: plan.required,
+    complete: !!plan.tile && plan.after >= plan.required
+  };
+}
+
+/** Put back the rows a failed removal had already deleted, then report the original failure. */
+function restoreClaims(plan, deleted, cause) {
+  var reason = cause && cause.message || cause;
+  var intact = function() {
+    return JSON.stringify(textValues(plan.sheet.getDataRange().getValues())) ===
+      JSON.stringify(plan.values);
+  };
+  try {
+    // A deletion can fail without having happened, and a second copy would stop the event.
+    if (!intact()) {
+      deleted.forEach(function(entry) {
+        plan.sheet.insertRowAfter(entry.row - 1);
+        plan.sheet.getRange(entry.row, 1, 1, entry.cells.length)
+          .setValues([entry.cells.map(function(cell, column) {
+            if (typeof cell !== 'string' || !cell) return cell;
+            return column === plan.columns.tile_id ? sheetText(cell) : "'" + cell;
+          })]);
+      });
+      SpreadsheetApp.flush();
+      if (!intact()) throw new Error('the rows differ');
+    }
+  } catch (err) {
+    throw new Error('The correction failed partway. Check the Claims rows for ' + plan.team +
+      ' against File > Version history. ' + reason);
+  }
+  throw new Error('The correction failed and Claims was left as it was. ' + reason);
 }
 
 // ---------------------------------------------------------------------------
@@ -1925,6 +1990,7 @@ function setConfigValue(sh, key, value) {
 function onOpen() {
   SpreadsheetApp.getUi().createMenu('Bingo')
     .addItem('Import board…', 'importBoard')
+    .addItem('Correct claims…', 'correctClaims')
     .addToUi();
 }
 
@@ -2547,6 +2613,259 @@ var IMPORT_PAGE = `
       say(message);
     }).applyBoardImport(el('text').value, stamp, el('accepted').checked);
   };
+</script>`;
+
+// ---------------------------------------------------------------------------
+// organizer tools: claim corrections
+//
+// The sidebar runs with the permission of whoever has the Sheet open, so it never needs or sees
+// admin_token. Its removals go through the same planUnclaim and unclaimLocked as the endpoint.
+// ---------------------------------------------------------------------------
+
+/** How many Audit rows the sidebar shows for one tile. */
+var AUDIT_HISTORY_LIMIT = 50;
+
+/** Open the corrections sidebar. */
+function correctClaims() {
+  SpreadsheetApp.getUi().showSidebar(
+    HtmlService.createHtmlOutput(PAGE_STYLE + CORRECTIONS_PAGE).setTitle('Correct claims'));
+}
+
+/** Every team's claimed tiles with their contributions. Rows that fail validation are included. */
+function listClaimedTiles() {
+  var values = textValues(sheet(SHEET_CLAIMS).getDataRange().getValues());
+  var columns = requireColumns(values[0], SHEET_CLAIMS, SHEET_HEADERS[SHEET_CLAIMS]);
+  var catalog = { byTileId: {} };
+  try {
+    catalog = readTiles();
+  } catch (err) {
+    // Items is broken; the claims can still be listed and corrected.
+  }
+  var groups = {};
+  var out = [];
+  for (var r = 1; r < values.length; r++) {
+    var row = values[r];
+    var team = String(row[columns.team]).trim();
+    var tileId = String(row[columns.tile_id]).trim();
+    if (!team || !tileId) continue;
+    var key = claimKey(team, tileId);
+    var group = groups[key];
+    if (!group) {
+      var tile = catalog.byTileId[tileMapKey(tileId)];
+      group = groups[key] = {
+        team: team, tileId: tileId, tileName: tile ? tile.name : String(row[columns.tile_name]),
+        progress: 0, required: tile ? tile.required : 0, items: []
+      };
+      out.push(group);
+    }
+    var itemId = parseInt(row[columns.item_id], 10);
+    if (!isNaN(itemId) && !findOption({ options: group.items }, itemId)) group.progress++;
+    group.items.push({
+      id: isNaN(itemId) ? null : itemId, name: String(row[columns.item_name]),
+      rsn: String(row[columns.rsn]), claimedAt: sheetTime(row[columns.claimed_at]),
+      source: String(row[columns.source])
+    });
+  }
+  return out.sort(function(a, b) {
+    return a.team.localeCompare(b.team) || a.tileName.localeCompare(b.tileName);
+  });
+}
+
+/** The newest Audit rows naming this tile, for every team. The raw payload is left out. */
+function listTileAudit(tileId) {
+  var values = textValues(sheet(SHEET_AUDIT).getDataRange().getValues());
+  var columns = requireColumns(values[0], SHEET_AUDIT, SHEET_HEADERS[SHEET_AUDIT]);
+  var out = [];
+  for (var r = values.length - 1; r >= 1 && out.length < AUDIT_HISTORY_LIMIT; r--) {
+    if (String(values[r][columns.tile_id]).trim() !== String(tileId).trim()) continue;
+    out.push({
+      at: sheetTime(values[r][columns.ts]), rsn: String(values[r][columns.rsn]),
+      itemId: String(values[r][columns.item_id]), result: String(values[r][columns.result]),
+      notes: String(values[r][columns.notes])
+    });
+  }
+  return out;
+}
+
+function sheetTime(value) {
+  if (Object.prototype.toString.call(value) !== '[object Date]' || isNaN(value.getTime())) {
+    return String(value == null ? '' : value);
+  }
+  return Utilities.formatDate(value,
+    SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone(), 'yyyy-MM-dd HH:mm');
+}
+
+/** Remove one contributed item, after confirmation. */
+function removeClaimedItem(team, tileId, itemId) {
+  // A missing item id must never widen into the whole tile.
+  if (typeof itemId !== 'number' || Math.floor(itemId) !== itemId) {
+    throw new Error('Nothing was changed. Choose an item in the sidebar.');
+  }
+  return correctClaim(team, tileId, itemId);
+}
+
+/** Remove every contribution to a tile, after confirmation. */
+function reopenTile(team, tileId) {
+  return correctClaim(team, tileId, null);
+}
+
+function correctClaim(team, tileId, itemId) {
+  team = String(team || '').trim();
+  tileId = String(tileId || '').trim();
+  if (!team || !tileId) throw new Error('Nothing was changed. Choose a tile in the sidebar.');
+
+  var shown = describeUnclaim(planUnclaim(team, tileId, itemId));
+  // Before the lock: Apps Script drops locks while a dialog is open.
+  var ui = SpreadsheetApp.getUi();
+  var answer = ui.alert(itemId == null ? 'Reopen this tile?' : 'Remove this item?', shown.text,
+    ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return 'Nothing was changed.';
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    throw new Error('Nothing was changed. The sheet is busy recording a claim; try again.');
+  }
+  try {
+    var plan = planUnclaim(team, tileId, itemId);
+    if (describeUnclaim(plan).signature !== shown.signature) {
+      throw new Error('Nothing was changed. This tile changed while you were confirming; ' +
+        'check it and try again.');
+    }
+    var result = unclaimLocked(plan, 'EDITOR',
+      { action: 'editor_unclaim', team: team, tile_id: tileId, item_id: itemId });
+    return 'Removed ' + result.removed + (result.removed === 1 ? ' claim' : ' claims') +
+      '. ' + team + ' is now at ' + result.progress + '/' + (result.required || '?') +
+      ' on "' + tileId + '".';
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** The confirmation text, and a signature that changes if it would describe something else. */
+function describeUnclaim(plan) {
+  if (!plan.removing.length) {
+    throw new Error('Nothing was changed. This is no longer recorded in Claims.');
+  }
+  var cell = function(entry, name) { return String(entry.cells[plan.columns[name]]); };
+  var total = '/' + (plan.required || '?');
+  var text = 'Team: ' + plan.team + '\n' +
+    'Tile: ' + (plan.tile ? plan.tile.name : cell(plan.removing[0], 'tile_name')) +
+    ' (' + plan.tileId + ')\n' +
+    plan.removing.map(function(entry) {
+      return 'Remove: ' + cell(entry, 'item_name') + ' (' + cell(entry, 'item_id') + '), from ' +
+        cell(entry, 'rsn') + '\n';
+    }).join('') +
+    'Progress: ' + plan.before + total + ' → ' + plan.after + total + '\n\n';
+  if (!plan.tile) {
+    text += 'This tile could not be read from Items.';
+  } else if (plan.before >= plan.required && plan.after < plan.required) {
+    text += 'The tile reopens and the team loses its ' + plan.tile.points + ' points.';
+  } else {
+    text += 'The tile stays ' + (plan.after >= plan.required ? 'complete.' : 'open.');
+  }
+  text += ' What you remove can be claimed again.';
+  return {
+    text: text,
+    signature: JSON.stringify([text, plan.removing.map(function(entry) { return entry.cells; })])
+  };
+}
+
+var CORRECTIONS_PAGE = `
+<input type="search" id="find" placeholder="Team, tile, item, or player" aria-label="Find a claim">
+<button id="refresh">Refresh</button>
+<div id="status" role="status"></div>
+<div id="tiles"></div>
+<script>
+  var el = function(id) { return document.getElementById(id); };
+  var tiles = [];
+  function add(parent, tag, text, className) {
+    var node = document.createElement(tag);
+    node.textContent = text;
+    if (className) node.className = className;
+    parent.appendChild(node);
+    return node;
+  }
+  function say(text, bad) {
+    el('status').textContent = text;
+    el('status').className = bad ? 'bad' : '';
+  }
+  function busy(on) {
+    document.querySelectorAll('button').forEach(function(button) { button.disabled = on; });
+  }
+  function fail(error) {
+    busy(false);
+    say(error.message, true);
+  }
+  function load(message, bad) {
+    busy(true);
+    say(message || 'Loading…', bad);
+    google.script.run.withFailureHandler(fail).withSuccessHandler(function(found) {
+      tiles = found;
+      busy(false);
+      say(message || '', bad);
+      draw();
+    }).listClaimedTiles();
+  }
+  // Reload either way: a refused correction usually means the list is out of date.
+  function correct(name, args) {
+    busy(true);
+    say('Confirm in the dialog.');
+    var run = google.script.run.withFailureHandler(function(error) { load(error.message, true); })
+      .withSuccessHandler(function(message) { load(message); });
+    if (name === 'remove') run.removeClaimedItem(args[0], args[1], args[2]);
+    else run.reopenTile(args[0], args[1]);
+  }
+  function showAudit(tile, box) {
+    box.textContent = 'Loading…';
+    google.script.run.withFailureHandler(function(error) { box.textContent = error.message; })
+      .withSuccessHandler(function(rows) {
+        box.textContent = '';
+        add(box, 'h3', 'Audit for this tile, all teams, newest first');
+        if (!rows.length) add(box, 'div', 'No Audit rows.', 'muted');
+        rows.forEach(function(row) {
+          add(box, 'div', [row.at, row.rsn, row.result, row.itemId && 'item ' + row.itemId,
+            row.notes].filter(Boolean).join(' · '), 'muted');
+        });
+      }).listTileAudit(tile.tileId);
+  }
+  function matches(tile, words) {
+    var text = [tile.team, tile.tileId, tile.tileName].concat(tile.items.map(function(item) {
+      return item.id + ' ' + item.name + ' ' + item.rsn;
+    })).join(' ').toLowerCase();
+    return words.every(function(word) { return text.indexOf(word) !== -1; });
+  }
+  function draw() {
+    var words = el('find').value.toLowerCase().split(/ +/).filter(Boolean);
+    var shown = tiles.filter(function(tile) { return matches(tile, words); });
+    el('tiles').textContent = '';
+    if (!shown.length) add(el('tiles'), 'p', tiles.length ? 'No matching claims.' : 'No claims yet.');
+    shown.forEach(function(tile) {
+      var box = add(el('tiles'), 'div', '', 'tile');
+      add(box, 'h3', tile.team + ': ' + tile.tileName + ' (' + tile.tileId + ')');
+      add(box, 'div', tile.required ? tile.progress + '/' + tile.required +
+        (tile.progress >= tile.required ? ', complete' : ', open') :
+        'This tile could not be read from Items.', tile.required ? 'muted' : 'bad');
+      tile.items.forEach(function(item) {
+        add(box, 'div', item.name + ' (' + (item.id === null ? 'no item id' : item.id) +
+          '), ' + item.rsn);
+        add(box, 'div', [item.claimedAt, item.source].filter(Boolean).join(' · '), 'muted');
+        if (item.id === null) return;
+        add(box, 'button', 'Remove item').onclick = function() {
+          correct('remove', [tile.team, tile.tileId, item.id]);
+        };
+      });
+      var actions = add(box, 'div', '');
+      add(actions, 'button', 'Reopen tile').onclick = function() {
+        correct('reopen', [tile.team, tile.tileId]);
+      };
+      var audit = add(actions, 'button', 'Audit history');
+      var rows = add(box, 'div', '');
+      audit.onclick = function() { showAudit(tile, rows); };
+    });
+  }
+  el('find').oninput = draw;
+  el('refresh').onclick = function() { load(); };
+  load();
 </script>`;
 
 // ---------------------------------------------------------------------------

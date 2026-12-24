@@ -47,7 +47,8 @@ with a reversible test tile separately when the change affects the Dink handoff.
 - `BingoResponses.java`, `BingoBoard.java`, `BingoItem.java`, `BoardResult.java`: wire and view models.
 - `src/test/java/dinkbingo/`: focused JUnit/Mockito tests plus the side-loaded client main.
 - `backend/Code.gs`: Apps Script backend and spreadsheet schema, plus the organizer's editor-only
-  functions: `setupSheet`, `validateEvent`, `startNewEvent`, `importBoard`, and the upgrade helpers.
+  functions: `setupSheet`, `validateEvent`, `startNewEvent`, `importBoard`, `correctClaims`, and the upgrade
+  helpers.
 - `backend/README.md`: organizer deployment and destructive claim smoke tests.
 - `SETUP.md`: event/player runbook and coverage limits.
 - `run-dev.sh`: builds and launches a side-loaded RuneLite client.
@@ -159,6 +160,9 @@ authorization and a reversible test tile/team.
 - `applyBoardImport` backs up `Items`, writes old and new rows in one call, and keeps the script lock
   for longer than `LOCK_TIMEOUT_MS` afterwards. Claims read `Items` before they wait for the lock, so
   a clear-then-write or a shorter hold lets a claim be decided against an empty or old board.
+- The admin endpoint and the corrections sidebar both remove claims through `planUnclaim` and
+  `unclaimLocked`. The sidebar confirms before taking the lock, because a dialog releases it, then
+  plans again and refuses if the result is no longer what was confirmed.
 - Show sheet values in the organizer pages with `textContent` only. Claim fields come from players.
 - When a request-path validation rule changes, update the matching `inspect*` function in `Code.gs`.
 - Canonicalize item IDs before matching.

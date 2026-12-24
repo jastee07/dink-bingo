@@ -167,6 +167,31 @@ no longer need.
 Cell formats are kept, and the text columns are set to plain text. `Items` must have the standard
 columns in order, with nothing to the right of `notes`.
 
+## Correcting claims
+
+Choose **Bingo → Correct claims…** in the spreadsheet, or run `correctClaims` from the Apps Script
+editor. A sidebar lists every tile a team has contributed to. Search by team, tile, item, or player.
+
+- **Remove item** takes away one contributed item.
+- **Reopen tile** removes every contribution that team made to the tile.
+- **Audit history** shows the newest 50 `Audit` rows for the tile, for all teams.
+
+Both removals first show the team, tile, items, and the progress before and after, and do nothing
+unless you answer **Yes**. If the tile changed while you were deciding, such as a new drop landing,
+nothing is removed and you are asked to look again. Players see the correction on their next refresh.
+
+A correction changes only that team's rows for that tile in `Claims`, and adds an `Audit` row with
+`EDITOR` as the player and `unclaimed` as the result. It works while other `Claims` rows are invalid.
+The sidebar uses your access to the spreadsheet and does not need `admin_token`. Anyone who can edit
+the spreadsheet can use it.
+
+It cannot add a claim or send a missed announcement again. The backend never posts to Discord; only a
+player's client does, because only it can take the screenshot.
+
+The first run may ask you to approve the same permission as [an import](#importing-a-board). To
+correct claims without the spreadsheet open, use the admin undo requests under
+[Smoke tests](#smoke-tests), which follow the same rules but do not ask for confirmation.
+
 ## Starting a new event
 
 To reuse a sheet, run `startNewEvent` from the Apps Script editor once the old event is over. A
@@ -328,6 +353,9 @@ curl -sL -X POST "$URL" -H 'Content-Type: application/json' -d '{"token":"'"$TOK
 After completion, green dye is a tile-complete duplicate. The `Claims` tab should contain
 exactly two rows for this team/tile.
 
+The next two requests are the advanced alternative to
+[correcting claims](#correcting-claims) in the spreadsheet.
+
 Admin undo just blue dye (expect progress 1/2), then re-check the board:
 
 ```bash
@@ -403,8 +431,9 @@ fail. Repair it one of two ways:
 
 - Restore the missing tile or option in `Items`, if the row is legitimate and `Items` is what
   changed. This is usually right when you renamed or reorganized tiles mid-event.
-- Remove the contribution with an admin `unclaim` (see the smoke tests above), which works
-  even while other rows fail validation and is the supported way to delete an orphan.
+- Remove the contribution with [**Bingo → Correct claims…**](#correcting-claims) or an admin
+  `unclaim` (see the smoke tests above). Both work even while other rows fail validation and are the
+  supported way to delete an orphan.
 
 The `Leaderboard` tab shows the same check in **Claims integrity** next to the team table, so
 you can spot the problem without reading an error response. Players see the reason in the

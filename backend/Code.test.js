@@ -1839,7 +1839,7 @@ function organizerWorld(tabs) {
   const world = {
     events, logs, alerts, tabs: new Map(), maxRows: 1000, held: false, uuid: 0,
     answer: { button: "OK", text: "NEW EVENT" }, prompts: 0, onSleep() {}, failOn: {},
-    menu: [], pages: []
+    menu: [], pages: [], choice: "YES", onAlert() {}
   };
 
   function makeSheet(name, rows) {
@@ -1890,6 +1890,15 @@ function organizerWorld(tabs) {
       getLastColumn: lastColumn,
       getMaxRows: () => maxRows,
       insertRowsAfter(_, count) { maxRows += count; },
+      insertRowAfter(r) {
+        maxRows++;
+        cells.splice(r, 0, []);
+      },
+      deleteRow(r) {
+        assert.strictEqual(world.held, true, "rows are only removed under the script lock");
+        if (world.failOn.deleteRow === r) throw new Error("delete failed");
+        cells.splice(r - 1, 1);
+      },
       getMaxColumns: () => 100,
       appendRow(row) {
         const at = lastRow() + 1;
@@ -1984,8 +1993,8 @@ function organizerWorld(tabs) {
   };
   const rule = new Proxy({}, { get: (_, key) => key === "build" ? () => ({}) : () => rule });
   const ui = {
-    Button: { OK: "OK", CANCEL: "CANCEL" },
-    ButtonSet: { OK_CANCEL: "OK_CANCEL" },
+    Button: { OK: "OK", CANCEL: "CANCEL", YES: "YES", NO: "NO", CLOSE: "CLOSE" },
+    ButtonSet: { OK_CANCEL: "OK_CANCEL", YES_NO: "YES_NO" },
     createMenu(name) {
       const menu = {
         addItem(label, handler) {
@@ -1997,9 +2006,12 @@ function organizerWorld(tabs) {
       return menu;
     },
     showModalDialog(page) { world.pages.push(page.html); },
-    alert(text) {
+    showSidebar(page) { world.pages.push(page.html); },
+    alert(...args) {
       assert.strictEqual(world.held, false, "a dialog drops the script lock");
-      alerts.push(text);
+      alerts.push(args.length > 1 ? args[1] : args[0]);
+      world.onAlert();
+      return world.choice;
     },
     prompt() {
       assert.strictEqual(world.held, false, "a dialog drops the script lock");
@@ -2340,7 +2352,8 @@ assert(!interrupted.config("token").includes(PLAYER_TOKEN));
 // Neither tool is reachable from the public web app.
 const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("function handleBoard"));
 ["validateEvent", "startNewEvent", "resetEventLocked", "onOpen", "importBoard",
-  "previewBoardImport", "applyBoardImport"].forEach(name => {
+  "previewBoardImport", "applyBoardImport", "correctClaims", "listClaimedTiles", "listTileAudit",
+  "removeClaimedItem", "reopenTile", "correctClaim"].forEach(name => {
   assert(!publicSource.includes(name), name + " must not be dispatched by doGet or doPost");
   const world = worldWith();
   const before = world.snapshot();
@@ -2577,5 +2590,149 @@ menuWorld.context.onOpen();
 menuWorld.menu.forEach(([, , handler]) =>
   assert.strictEqual(typeof menuWorld.context[handler], "function"));
 assertPage(menuWorld, "importBoard", ["previewBoardImport", "applyBoardImport"]);
+assertPage(menuWorld, "correctClaims",
+  ["listClaimedTiles", "listTileAudit", "removeClaimedItem", "reopenTile"]);
+
+// ---------------------------------------------------------------------------
+// Organizer tools: claim corrections (#49).
+// ---------------------------------------------------------------------------
+
+// Two of three dyes makes the tile complete for Team One; Team Two holds one of them.
+const DYE_CLAIMS = [
+  ["Team One", "dye", "Any two dyes", 26809, "Blue dye", "Jake", claimedOn, "claim-d", "'=x", 2, true],
+  ["Team Two", "dye", "Any two dyes", 26807, "Green dye", "Alex", claimedOn, "claim-e", "", 1, false]
+];
+const dyeWorld = change => worldWith(t => {
+  t.Claims.push(...DYE_CLAIMS.map(row => row.slice()));
+  if (change) change(t);
+});
+const claimIds = world => world.rows("Claims").slice(1).map(row => row[7]);
+const exceptClaimsAndAudit = world => JSON.stringify(world.names()
+  .filter(name => name !== "Claims" && name !== "Audit").map(name => [name, world.rows(name)]));
+
+// What the sidebar lists.
+const listing = plain(dyeWorld().context.listClaimedTiles());
+assert.deepStrictEqual(listing.map(t => [t.team, t.tileId, t.progress, t.required, t.items.length]),
+  [["Team One", "dye", 2, 2, 2], ["Team One", "whip", 1, 1, 1], ["Team Two", "dye", 1, 2, 1]]);
+assert.deepStrictEqual(listing[0].items[1], {
+  id: 26809, name: "Blue dye", rsn: "Jake", claimedAt: "2026-01-20 12.00.00", source: "=x"
+});
+assert.deepStrictEqual(plain(dyeWorld().context.listTileAudit("whip")), [
+  { at: "2026-01-20 12.00.00", rsn: "jake", itemId: "4151", result: "claimed", notes: "" }
+]);
+assert.strictEqual(dyeWorld(t => {
+  for (let i = 0; i < 80; i++) t.Audit.push([claimedOn, "jake", i, "duplicate", "", "{}", "dye"]);
+}).context.listTileAudit("dye")[0].itemId, "79", "the newest rows come first");
+
+// Removing one item from a completed tile reopens it, and touches nothing else.
+const partial = dyeWorld();
+const otherTabs = exceptClaimsAndAudit(partial);
+assert.strictEqual(partial.context.removeClaimedItem("Team One", "dye", 26809),
+  'Removed 1 claim. Team One is now at 1/2 on "dye".');
+assert.strictEqual(partial.alerts[0], "Team: Team One\nTile: Any two dyes (dye)\n" +
+  "Remove: Blue dye (26809), from Jake\nProgress: 2/2 → 1/2\n\n" +
+  "The tile reopens and the team loses its 5 points. What you remove can be claimed again.");
+assert.deepStrictEqual(claimIds(partial), ["claim-a", "claim-b", "claim-e"]);
+assert.strictEqual(exceptClaimsAndAudit(partial), otherTabs, "only Claims and Audit change");
+const editorAudit = partial.rows("Audit").pop();
+assert.deepStrictEqual([editorAudit[1], editorAudit[2], editorAudit[3], editorAudit[4], editorAudit[6]],
+  ["EDITOR", 26809, "unclaimed", "team Team One, tile dye, removed 1, progress 1/2", "dye"]);
+assert.deepStrictEqual(JSON.parse(editorAudit[5]),
+  { action: "editor_unclaim", team: "Team One", tile_id: "dye", item_id: 26809 });
+[PLAYER_TOKEN, ADMIN_TOKEN].forEach(token => {
+  assert(!JSON.stringify([partial.alerts, partial.logs, partial.pages, partial.rows("Audit"),
+    plain(partial.context.listClaimedTiles()), plain(partial.context.listTileAudit("dye"))])
+    .includes(token));
+});
+// The next drop counts against the corrected state.
+assert.strictEqual(output(partial.context.handleClaim({ token: PLAYER_TOKEN, rsn: "Sam",
+  itemId: 26811, itemName: "Red dye", claimId: "after-correction" })).status, "claimed");
+
+// Reopening removes the team's whole tile and leaves the other team's.
+const reopened = dyeWorld();
+assert.strictEqual(reopened.context.reopenTile("Team One", "dye"),
+  'Removed 2 claims. Team One is now at 0/2 on "dye".');
+assert(/Green dye \(26807\), from Sam\nRemove: Blue dye/.test(reopened.alerts[0]));
+assert.deepStrictEqual(claimIds(reopened), ["claim-a", "claim-e"]);
+
+// The endpoint and the sidebar make the same change.
+const byToken = dyeWorld();
+output(byToken.context.handleUnclaim({ admin_token: ADMIN_TOKEN, team: "Team One", tile_id: "dye" }));
+assert.deepStrictEqual(byToken.rows("Claims"), reopened.rows("Claims"));
+assert.strictEqual(byToken.rows("Audit").pop()[1], "ADMIN");
+
+// Rows that stop the event can be listed and removed while they do.
+const orphaned = dyeWorld(t => {
+  t.Claims.push(["Team Two", "gone", "Old tile", 5, "Relic", "Alex", claimedOn, "claim-f", "", 1, true]);
+  t.Claims.push(DYE_CLAIMS[1].slice(0, 7).concat("claim-g", "", 1, false));
+});
+assert.deepStrictEqual(plain(orphaned.context.listClaimedTiles())
+  .filter(t => t.team === "Team Two").map(t => [t.tileId, t.progress, t.required]),
+[["dye", 1, 2], ["gone", 1, 0]]);
+orphaned.context.reopenTile("Team Two", "gone");
+assert(orphaned.alerts[0].includes("could not be read from Items"));
+assert.strictEqual(orphaned.context.removeClaimedItem("Team Two", "dye", 26807),
+  'Removed 2 claims. Team Two is now at 0/2 on "dye".');
+orphaned.context.readClaims(orphaned.context.readTiles());
+const brokenItems = dyeWorld(t => { t.Items[1][4] = "three"; });
+brokenItems.context.reopenTile("Team One", "whip");
+assert.deepStrictEqual(claimIds(brokenItems), ["claim-b", "claim-d", "claim-e"]);
+
+// Nothing changes unless what was confirmed is still exactly what would happen.
+const addClaim = (team, itemId, id) => w => w.tabs.get("Claims").appendRow(
+  [team, "dye", "Any two dyes", itemId, "Dye", "Sam", claimedOn, id, "", 2, true]);
+[
+  ["declining", w => { w.choice = "NO"; }, null],
+  ["closing the dialog", w => { w.choice = "CLOSE"; }, null],
+  ["a busy lock", w => { w.lockBusy = true; }, /busy recording a claim/],
+  ["a failed removal", w => { w.failOn.deleteRow = 3; }, /Claims was left as it was. delete failed/]
+].forEach(([label, prepare, pattern]) => {
+  const world = dyeWorld();
+  prepare(world);
+  const before = world.snapshot();
+  const attempt = () => world.context.reopenTile("Team One", "dye");
+  if (pattern) assert.throws(attempt, pattern, label);
+  else assert.strictEqual(attempt(), "Nothing was changed.");
+  assert.strictEqual(world.snapshot(), before, label + " changes nothing");
+  assert.strictEqual(world.held, false);
+});
+// The restored rows are still text, so the claim id and source read back as they were.
+const restored = dyeWorld();
+restored.failOn.deleteRow = 3;
+assert.throws(() => restored.context.reopenTile("Team One", "dye"));
+assert.deepStrictEqual(restored.tabs.get("Claims").cells[3].slice(7, 9), ["'claim-d", "'=x"]);
+
+// A drop recorded while the dialog is open changes the result on the same tile only.
+const raced = dyeWorld(t => t.Claims.splice(3, 1));
+raced.onAlert = () => {
+  raced.onAlert = () => {};
+  assert.strictEqual(output(raced.context.handleClaim({ token: PLAYER_TOKEN, rsn: "Jake",
+    itemId: 26811, itemName: "Red dye", claimId: "during-dialog" })).status, "claimed");
+};
+assert.throws(() => raced.context.removeClaimedItem("Team One", "dye", 26807),
+  /changed while you were confirming/);
+assert.deepStrictEqual(claimIds(raced), ["claim-a", "claim-b", "claim-e", "during-dialog"]);
+const unrelated = dyeWorld(t => t.Claims.splice(4, 1));
+unrelated.onAlert = () => addClaim("Team Two", 26811, "other-team")(unrelated);
+unrelated.context.removeClaimedItem("Team One", "dye", 26807);
+assert.deepStrictEqual(claimIds(unrelated), ["claim-a", "claim-d", "other-team"]);
+
+// Repeating a correction, including one confirmed twice at once, removes nothing more.
+assert.throws(() => partial.context.removeClaimedItem("Team One", "dye", 26809), /no longer recorded/);
+const doubled = dyeWorld();
+doubled.onAlert = () => {
+  doubled.onAlert = () => {};
+  doubled.context.removeClaimedItem("Team One", "dye", 26807);
+};
+assert.throws(() => doubled.context.removeClaimedItem("Team One", "dye", 26807), /no longer recorded/);
+assert.strictEqual(doubled.rows("Claims").length, 4);
+
+// A missing item id must not become a whole-tile removal.
+[undefined, null, "", "26807", NaN].forEach(itemId => {
+  const world = dyeWorld();
+  assert.throws(() => world.context.removeClaimedItem("Team One", "dye", itemId), /Choose an item/);
+  assert.strictEqual(world.alerts.length, 0);
+});
+assert.throws(() => dyeWorld().context.reopenTile("", "dye"), /Choose a tile/);
 
 console.log("Apps Script grouped-tile and security tests passed");
