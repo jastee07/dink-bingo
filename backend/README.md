@@ -268,13 +268,13 @@ player whose connection was down, or who closed the client before the claim went
 must hold:
 
 - The claim names this event's `event_id`. A drop from another event is never accepted.
-- It arrives within `late_claim_hours` of `event_end`. The default is 24, and the maximum 168. `0`
+- It arrives within `late_claim_hours` of `event_end`. The default is 1, and the maximum 168. `0`
   turns late claims off.
 - The drop time the client reports is not before `event_start` or after `event_end`.
 
 Anything else gets `event_closed` and no progress or points, but the drop is still recorded for
 review: its `Audit` row has the player, the item, and a note such as `NOT COUNTED, drop reported at
-2026-01-10 11:58 EST: received more than 24 hours after event_end`. To count it after all, add a
+2026-01-10 11:58 EST: received more than 1 hour after event_end`. To count it after all, add a
 `Claims` row by hand.
 
 The client sends the drop time as an absolute instant, so the player's time zone does not matter. The

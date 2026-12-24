@@ -2465,7 +2465,7 @@ assert.strictEqual(strict.rows("Claims").length, 3);
   const generated = old.config("event_id")[0];
   assert(old.context.EVENT_ID_PATTERN.test(generated), helper + " generates an id");
   assert.strictEqual(old.config("token")[0], PLAYER_TOKEN, helper + " leaves the token alone");
-  assert.deepStrictEqual(old.config("late_claim_hours"), [24]);
+  assert.deepStrictEqual(old.config("late_claim_hours"), [1]);
   assert.strictEqual(old.rows("Claims")[0][11], "late_drop_at", helper + " adds the late column");
   assert.strictEqual(old.held, false);
   old.context[helper]();
@@ -2493,7 +2493,7 @@ assert.strictEqual(boardOf(recoded, { token: "wrong" }).verificationCode, undefi
 // ---------------------------------------------------------------------------
 
 const HOUR = 60 * 60 * 1000;
-const windowEnd = new Date(Date.now() - HOUR);
+const windowEnd = new Date(Date.now() - HOUR / 2);
 const windowStart = new Date(Date.now() - 48 * HOUR);
 const endedWorld = change => worldWith(t => {
   t.Config[3][1] = windowStart;
@@ -2529,6 +2529,17 @@ assert(Array.from(ended.context.collectEventFindings(new Date())).some(f =>
 [windowEnd.getTime(), windowStart.getTime()].forEach(droppedAt =>
   assert.strictEqual(claimTo(endedWorld(), lateClaim({ droppedAt })).status, "claimed"));
 
+// Without a setting the period is one hour.
+[[59, "claimed"], [61, "event_closed"]].forEach(([minutes, status]) => {
+  const end = Date.now() - minutes * 60 * 1000;
+  const world = endedWorld(t => { t.Config[4][1] = new Date(end); });
+  assert.strictEqual(claimTo(world, lateClaim({ droppedAt: end - 1000 })).status, status,
+    minutes + " minutes after the end");
+  if (status === "event_closed") {
+    assert(world.rows("Audit")[2][4].endsWith("received more than 1 hour after event_end"));
+  }
+});
+
 // Everything else stays closed, says why in Audit, and keeps that answer.
 [
   ["after the end", { droppedAt: windowEnd.getTime() + 1 }, /outside the event/],
@@ -2537,7 +2548,7 @@ assert(Array.from(ended.context.collectEventFindings(new Date())).some(f =>
   ["no drop time", { droppedAt: undefined }, /no event id or drop time/],
   ["a text drop time", { droppedAt: String(inTime) }, /no event id or drop time/],
   ["no event id", { eventId: undefined }, /no event id or drop time/],
-  ["past the grace period", {}, /more than 0.5 hours/, 0.5],
+  ["past the grace period", {}, /more than 0.25 hours/, 0.25],
   ["late claims off", {}, /more than 0 hours/, 0]
 ].forEach(([label, overrides, reason, hours]) => {
   const world = endedWorld(t => {
