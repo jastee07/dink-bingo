@@ -311,59 +311,76 @@ public class BingoPlugin extends Plugin {
                 fetchState = fetchStateBeforeCheck;
                 restored = true;
             }
+            // Still under the lock, so the check above and these writes are one step. A newer
+            // refresh cannot start its fetch, and a logout cannot clear the board, until this
+            // outcome is fully written; whichever comes second is then the one that stays.
+            if (apply) {
+                applyOutcome(result, error);
+            }
         }
 
-        if (apply) {
-            if (error == null && result != null && result.isSuccess()) {
-                BingoBoard board = result.getBoard();
-                currentBoard = board;
-                boardLoaded = true;
-                fetchState = SystemStatus.Fetch.LOADED;
-                lastBackendError = null;
-                // Re-enables detection if an earlier refusal suspended it.
-                detector.setBoard(board);
-                // Only reached for a lifecycle-current refresh, so a stale completion from an
-                // older request can never move the timestamp forward.
-                panel.markRefreshSucceeded();
-                renderBoard(board, true);
-            } else {
-                // A reason only exists when the backend answered and refused. Everything
-                // else really is a failed round trip, which is what the generic message says.
-                String backendError = result == null ? null : result.getBackendError();
-                fetchState = backendError != null
-                    ? SystemStatus.Fetch.REJECTED : SystemStatus.Fetch.UNREACHABLE;
-                lastBackendError = backendError;
-                if (backendError != null) {
-                    // An explicit refusal -- a rotated token, a redeployed script, a broken
-                    // sheet -- means the backend will not honour this client as it stands.
-                    // Keeping the old board on screen and still submitting drops against it
-                    // hides the reason behind a board that looks current and produces claims
-                    // that cannot succeed. Stop detecting and say so; the rows stay as
-                    // reference, labelled.
-                    detector.setDetectionEnabled(false);
-                    if (boardLoaded) {
-                        panel.renderStale(currentBoard, true, config.boardView(),
-                            config.hideCompletedTiles(), backendError);
-                    } else {
-                        panel.renderLoadError(backendError);
-                    }
-                } else if (boardLoaded) {
-                    // The rows stay exactly as they are -- the board is probably still correct
-                    // and the next drop may well get through -- but they are no longer
-                    // confirmed current, and saying so is the whole point.
-                    panel.markRefreshFailed();
-                } else {
-                    panel.renderLoadError();
-                }
-            }
-            // After the outcome has been applied, so the report and the board can never
-            // disagree about what the last fetch did.
-            publishSystemStatus();
-        } else if (restored) {
+        // After the outcome has been applied, so the report and the board can never
+        // disagree about what the last fetch did.
+        if (apply || restored) {
             publishSystemStatus();
         }
         if (followUp) {
             refreshBoard();
+        }
+    }
+
+    /**
+     * Writes what a current refresh concluded. Called with {@link #refreshStateLock} held, so it
+     * must not block: the panel only queues work for the Swing thread, and the detector only
+     * updates its own state.
+     */
+    private void applyOutcome(@Nullable BoardResult result, @Nullable Throwable error) {
+        if (error == null && result != null && result.isSuccess()) {
+            BingoBoard board = result.getBoard();
+            currentBoard = board;
+            boardLoaded = true;
+            fetchState = SystemStatus.Fetch.LOADED;
+            lastBackendError = null;
+            // Re-enables detection if an earlier refusal suspended it.
+            detector.setBoard(board);
+            // Only reached for a lifecycle-current refresh, so a stale completion from an
+            // older request can never move the timestamp forward.
+            panel.markRefreshSucceeded();
+            renderBoard(board, true);
+        } else {
+            // A reason only exists when the backend answered and refused. Everything
+            // else really is a failed round trip, which is what the generic message says.
+            String backendError = result == null ? null : result.getBackendError();
+            fetchState = backendError != null
+                ? SystemStatus.Fetch.REJECTED : SystemStatus.Fetch.UNREACHABLE;
+            lastBackendError = backendError;
+            boolean busy = BingoErrors.isBusy(backendError);
+            if (backendError != null && !busy) {
+                // An explicit refusal -- a rotated token, a redeployed script, a broken
+                // sheet -- means the backend will not honour this client as it stands.
+                // Keeping the old board on screen and still submitting drops against it
+                // hides the reason behind a board that looks current and produces claims
+                // that cannot succeed. Stop detecting and say so; the rows stay as
+                // reference, labelled.
+                detector.setDetectionEnabled(false);
+                if (boardLoaded) {
+                    panel.renderStale(currentBoard, true, config.boardView(),
+                        config.hideCompletedTiles(), backendError);
+                } else {
+                    panel.renderLoadError(backendError);
+                }
+            } else if (boardLoaded) {
+                // A busy backend (lock_timeout) is temporary, like a failed round trip,
+                // so it gets the same treatment: keep claiming.
+                // The rows stay exactly as they are -- the board is probably still correct
+                // and the next drop may well get through -- but they are no longer
+                // confirmed current, and saying so is the whole point.
+                panel.markRefreshFailed();
+            } else if (busy) {
+                panel.renderLoadError(backendError);
+            } else {
+                panel.renderLoadError();
+            }
         }
     }
 
@@ -449,10 +466,11 @@ public class BingoPlugin extends Plugin {
 
     /** The plugin's own view of the board, without touching the detector or the panel. */
     private void forgetBoard() {
-        currentBoard = BingoBoard.EMPTY;
-        boardLoaded = false;
-        lastBackendError = null;
+        // Under the lock so it cannot interleave with a completion that is writing its board.
         synchronized (refreshStateLock) {
+            currentBoard = BingoBoard.EMPTY;
+            boardLoaded = false;
+            lastBackendError = null;
             fetchState = SystemStatus.Fetch.NOT_CHECKED;
             fetchStateBeforeCheck = SystemStatus.Fetch.NOT_CHECKED;
         }

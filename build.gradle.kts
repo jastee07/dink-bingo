@@ -39,14 +39,12 @@ dependencies {
     testImplementation(group = "org.junit.jupiter", name = "junit-jupiter-engine", version = junitVersion)
     testRuntimeOnly(group = "org.junit.platform", name = "junit-platform-launcher", version = "1.5.2")
 
-    // mocking and test injection used by runelite client
+    // mocking used by runelite client
     testImplementation(group = "org.mockito", name = "mockito-core", version = "4.11.0") // runelite uses 3.1.0
-    testImplementation(group = "com.google.inject.extensions", name = "guice-testlib", version = "7.0.0") {
-        exclude(group = "com.google.inject", module = "guice") // already provided by runelite client
-    }
 
-    // okhttp is provided by the runelite client at runtime; mockwebserver is test-only
-    testImplementation(group = "com.squareup.okhttp3", name = "mockwebserver", version = "5.5.0")
+    // okhttp is provided by the runelite client at runtime; mockwebserver is test-only and
+    // kept on the client's OkHttp line so tests run against the OkHttp that ships
+    testImplementation(group = "com.squareup.okhttp3", name = "mockwebserver", version = "3.14.9")
 }
 
 group = "dinkbingo"

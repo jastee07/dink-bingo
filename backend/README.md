@@ -1,6 +1,7 @@
 # Bingo with Dink Notifications backend (Google Sheet + Apps Script)
 
-The spreadsheet is the single source of truth for the board. The plugin never decides
+The spreadsheet is the single authority on board state. It records what clients report and does
+not verify that a drop happened. The plugin never decides
 whether a tile is complete — it asks, and announces each accepted `progress` contribution
 and the final `claimed` contribution.
 
@@ -274,7 +275,14 @@ sidebar, and the plugin keeps retrying, so a claim in flight during the repair s
 
 The player `token` is a shared event credential. Every participant needs it, so it stops
 drive-by posts but not a determined participant. The `/exec` URL alone does not authorize a
-board lookup or claim. The mitigations are visibility and reversibility:
+board lookup or claim.
+
+A `Claims` row without a matching Dink screenshot is not proof of a drop: any token holder can
+send a claim for any rostered RSN, and the backend cannot check that the loot happened. See
+[what a claim proves](../README.md#what-a-claim-proves). Stronger verification codes are tracked
+in [#50](https://github.com/jastee07/dink-bingo/issues/50).
+
+The mitigations are visibility and reversibility:
 
 - `Audit` records operational claim/unclaim fields but allowlists out tokens and webhook URLs.
 - `Attempts` records terminal rejections against their claim id so retries are stable. It
@@ -285,8 +293,8 @@ board lookup or claim. The mitigations are visibility and reversibility:
 - Request strings are stored as text. A `source`, `claimId`, `itemName`, or `rsn` that starts
   with `=`, `+`, `-`, or `@` cannot run as a formula in this spreadsheet.
 - `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
-- The backend holds no webhook and makes no outbound requests. Discord delivery belongs
-  entirely to each player's own Dink configuration.
+- The backend makes no outbound requests.
+  [Webhook storage](../SECURITY.md#credential-boundaries).
 
 ### Unauthenticated traffic
 

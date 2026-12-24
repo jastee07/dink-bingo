@@ -10,7 +10,7 @@ It is a **companion** to [Dink](https://github.com/pajlads/DinkPlugin), not a fo
 both from the Plugin Hub; Dink keeps updating independently.
 
 ```
-Bingo with Dink Notifications  ──(1) POST contribution ──▶  Apps Script ──▶  Google Sheet  (source of truth)
+Bingo with Dink Notifications  ──(1) POST contribution ──▶  Apps Script ──▶  Google Sheet  (decides what counts)
             ◀─(2) progress / claimed / duplicate ─┘
             │
             └─(3) accepted progress or completion:
@@ -23,7 +23,10 @@ Bingo with Dink Notifications  ──(1) POST contribution ──▶  Apps Scrip
 The sheet is the only thing allowed to credit an item or complete a tile, so the same item
 cannot count twice no matter how many clients are running. But the *announcement* is fired
 from the client, because the backend can't take a screenshot of your game. You get central
-deduplication and proof of each accepted contribution.
+deduplication and a screenshot to check each accepted contribution against.
+
+The sheet decides what counts, but it does not verify that a drop happened. It records what
+clients report. See [what a claim proves](#what-a-claim-proves).
 
 ## Setup
 
@@ -45,9 +48,9 @@ spreadsheet timezone is authoritative for all players; their local timezones do 
 claim eligibility. Both boundaries are inclusive, and the backend rejects out-of-window claims
 before writing to `Claims`.
 
-Keep the editable Sheet and the admin token in its `Config` tab organizer-only. Share the
-deployed `/exec` URL and event token with players. Configure webhooks in the client through
-Dink or the **Bingo Webhook Override**.
+Keep the editable Sheet organizer-only. Players receive the `/exec` URL and event token, not
+Sheet access. The admin token stays in the organizer-owned `Config` tab.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 To allow public read-only access to the board, use **File → Share → Publish to web** and
 select only the `Leaderboard` tab. Share the published URL, not the spreadsheet URL. Google
@@ -82,7 +85,8 @@ Existing sheets must follow the
 The sidebar shows when the board last loaded, so a board that has quietly stopped refreshing
 does not look identical to a current one. `Updated 14:32` means it is live, `Refreshing…` that
 a fetch is running, and `Last updated 14:32 — refresh failed` that the rows are the last good
-board. An explicit refusal from the backend also stops claim detection and says so.
+board. An explicit refusal from the backend also stops claim detection and says so. A busy
+backend (`lock_timeout`) is temporary, so it keeps the board and keeps claiming.
 
 That's it — the player's RSN is matched against the `Teams` tab, so nobody has to pick their
 own team in config. The sidebar keeps the team summary and Refresh button visible while long
@@ -189,6 +193,9 @@ current local date, time, time zone, and event code, so Dink includes them in sc
 Change the code whenever the organizer starts a new bingo. A blank code is shown as
 `Not configured` rather than being silently omitted.
 
+The overlay is a coordination aid and is not tamper-proof: the code comes from the player's own
+settings and the time from their own computer.
+
 ## How detection works
 
 Loot is read from RuneLite's own events (`ServerNpcLoot`, `NpcLootReceived`,
@@ -277,8 +284,21 @@ participant. The mitigations are visibility and reversibility:
 - Request strings are stored as text. A loot source, claim id, item name, or RSN starting
   with `=`, `+`, `-`, or `@` cannot run as a formula in the organizer's spreadsheet.
 - `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
-- The backend holds no webhook and makes no outbound requests; a player's Dink webhook
-  remains in their own secret RuneLite configuration.
+- The backend makes no outbound requests.
+  [Webhook storage](SECURITY.md#credential-boundaries).
+
+### What a claim proves
+
+**A `Claims` row without a matching Dink screenshot is not proof of a drop.** Anyone with the
+event token can send a claim for any rostered RSN and any item on the board, without the plugin
+and without a drop. The backend checks the token, roster, board, and event window. It has no way
+to check that the loot happened.
+
+The Dink screenshot is the evidence. If prizes or rankings matter, match each `Claims` row to its
+Discord post, and ask the player about any row that has none. A missing post is not proof of
+cheating either: Dink may be misconfigured, or the client may have closed before the post went out.
+The verification code in a screenshot helps you match it to the event, but players enter it
+themselves. A code supplied by the backend is tracked in [#50](https://github.com/jastee07/dink-bingo/issues/50).
 
 For a friendly clan event this is the right trade-off. If you need more, move the backend off
 Apps Script and issue per-player tokens.

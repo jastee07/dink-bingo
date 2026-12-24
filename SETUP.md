@@ -71,9 +71,10 @@ API is a coordinated cutover: do this between events or during a maintenance win
 the script and update every player to the threshold-capable plugin build.
 Use `refreshLeaderboard` for later formula-only updates.
 
-Keep the editable spreadsheet organizer-only. Its `Config` tab contains the participant and
-admin tokens. Anyone with access to the Sheet may be able to see those values even if the tab
-is hidden. Configure Discord webhooks in the client through Dink or the **Bingo Webhook Override**.
+Keep the editable spreadsheet organizer-only. The `Config` tab contains the participant token
+and the organizer-only admin token. Hiding the tab is cosmetic and does
+not make those values safe from people who can view or edit the Sheet.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 ### 2. Deploy
 
@@ -98,7 +99,8 @@ event's worth of confusion.
 ### 4. Hand out
 
 Send participants exactly two things: the **`/exec` URL** and the **`token`** from `Config`.
-Keep `admin_token` and the editable Sheet URL organizer-only.
+Keep `admin_token` and the editable Sheet URL to yourself.
+[Webhook storage](SECURITY.md#credential-boundaries).
 
 ### During the event
 
@@ -111,6 +113,12 @@ Keep `admin_token` and the editable Sheet URL organizer-only.
 - `Audit` logs claim and unclaim attempts including rejects, using an allowlist that excludes
   event tokens, admin tokens, and webhook URLs. This is where you look when someone says
   "it didn't count".
+- **A `Claims` row without a matching Dink screenshot is not proof of a drop.** Anyone with the
+  event token can send a claim for any rostered RSN, and the backend cannot check that the loot
+  happened. If prizes or rankings matter, match each row to its Discord post and ask the player
+  about any row that has none. A post can also be missing for innocent reasons, such as a
+  misconfigured Dink or a client that closed too early. See
+  [what a claim proves](README.md#what-a-claim-proves).
 - To remove one credited item and reduce progress:
   ```bash
   curl -sL -X POST "$URL" -H 'Content-Type: application/json' \
@@ -178,7 +186,7 @@ one link in that chain.
 | Team | Resolved from the `Teams` tab | Your name is missing from it, or spelled differently |
 | Event | Open | Closed, so no drop will be claimed |
 | Board | Loaded and live | On screen but no longer refreshing |
-| Claim detection | Drops are being submitted | Suspended after the backend refused a refresh |
+| Claim detection | Drops are being submitted | Suspended after the backend refused a refresh (a busy backend does not suspend it) |
 | Dink | Installed and switched on | Missing or off — tiles still count, but nothing is announced |
 | Webhook override | Not set, or a valid HTTPS webhook | Set, but nothing in it is HTTPS, so Dink's own channel is used |
 | Loot Tracker | Installed and switched on | Off, so chest and casket drops are not seen at all |
@@ -317,3 +325,7 @@ Before the event, optionally enable **Show Verification Overlay** in Bingo with 
 organizer-provided **Bingo Verification Code**. The overlay stays visible until disabled and
 shows the player's current local date, time, time zone, and event code. Update the code for
 each bingo; a blank code is visibly labeled `Not configured`.
+
+The code is a coordination aid and is not tamper-proof. Each player types it into their own
+settings, and the time comes from their own computer. A code supplied by the backend is tracked in
+[#50](https://github.com/jastee07/dink-bingo/issues/50).
