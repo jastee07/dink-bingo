@@ -46,7 +46,8 @@ and the final `claimed` contribution.
    offset. Start and end are inclusive, and invalid or reversed boundaries reject requests
    instead of opening the event.
 
-   Optionally set `event_name`, which players see in their **System check**. Leave the generated
+   Optionally set `event_name`, which players see in their **System check**, and
+   `verification_code`, up to 24 characters, which appears in the screenshot overlay. Leave the generated
    `event_id` alone; see [Event identity and versions](#event-identity-and-versions).
 
    The backend does not post to Discord. Announcements come from each player's client through
@@ -108,7 +109,8 @@ It then:
 1. Checks that the tabs and columns are intact, and stops if they are not.
 2. Copies `Claims`, `Attempts`, and `Audit` to tabs named like `Claims 2026-01-20 12.00.00`, and
    compares each copy with the original. A tab with no rows is skipped.
-3. Replaces `token`, `admin_token`, and `event_id`, and blanks `event_name`.
+3. Replaces `token`, `admin_token`, and `event_id`, and blanks `event_name` and
+   `verification_code`.
 4. Waits about ten seconds, so a claim already in progress with the old token cannot reach the new
    event.
 5. Clears the rows of the three live tabs, keeping headers and formats.
@@ -122,7 +124,7 @@ the tokens each time.
 **Afterwards:**
 
 1. Update `Items` and `Teams`.
-2. Set `event_name`, `event_start`, and `event_end`. While the dates are blank, the event is open to anyone who has
+2. Set `event_name`, a new `verification_code`, `event_start`, and `event_end`. While the dates are blank, the event is open to anyone who has
    the new token.
 3. Run `validateEvent`.
 4. Send players the new `token` from `Config`. The `/exec` URL is the same and you do not need to
@@ -160,7 +162,7 @@ There is no end date for this. If a later change makes old plugins unsafe, raisi
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `?action=ping` | Liveness check, no auth |
-| `POST` | body `{action:"board", token, rsn, apiVersion?}` | The event id, name, and version, the caller's team, remaining count, and every tile with its claim state |
+| `POST` | body `{action:"board", token, rsn, apiVersion?}` | The event id, name, verification code, and version, the caller's team, remaining count, and every tile with its claim state |
 | `POST` | body `{token, rsn, itemId, itemName, source, claimId, eventId?, apiVersion?}` | Attempt a claim |
 | `POST` | body `{action:"unclaim", admin_token, team, tile_id, item_id?}` | Admin undo for one contributed item, or the whole tile when `item_id` is omitted |
 
@@ -371,8 +373,9 @@ board lookup or claim.
 
 A `Claims` row without a matching Dink screenshot is not proof of a drop: any token holder can
 send a claim for any rostered RSN, and the backend cannot check that the loot happened. See
-[what a claim proves](../README.md#what-a-claim-proves). Stronger verification codes are tracked
-in [#50](https://github.com/jastee07/dink-bingo/issues/50).
+[what a claim proves](../README.md#what-a-claim-proves). `verification_code` helps match a
+screenshot to the event. It is shown to every player, so it is not a credential and proves nothing
+on its own.
 
 The mitigations are visibility and reversibility:
 

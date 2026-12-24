@@ -59,6 +59,8 @@ config. Total player-side effort is about a minute.
    end are inclusive; claims outside the window are rejected with `event_closed`. Invalid or
    reversed boundaries fail closed. The backend never posts to Discord; every announcement
    comes from a player's own Dink install, which is what attaches the screenshot.
+   Optionally set `event_name`, and set `verification_code` if you want a code in screenshots. See
+   [Screenshot verification overlay](#screenshot-verification-overlay).
 8. **`Leaderboard` tab** — read-only event view. It shows K-of-N progress, completed tiles,
    earned points, remaining tiles, and remaining points for every team. Points are awarded only
    when progress reaches `required_count`. Make corrections in `Items`, `Teams`, or `Claims`;
@@ -140,8 +142,8 @@ Keep `admin_token` and the editable Sheet URL to yourself.
 ### Reusing the sheet for another event
 
 Run `startNewEvent` from the Apps Script editor. It archives `Claims`, `Attempts`, and `Audit` to
-dated tabs, clears the live ones, replaces both tokens and the event id, and blanks the event name
-and dates. Every player is
+dated tabs, clears the live ones, replaces both tokens and the event id, and blanks the event name,
+verification code, and dates. Every player is
 disconnected until you send them the new `token`; the `/exec` URL does not change. Read
 [Starting a new event](backend/README.md#starting-a-new-event) first, especially if you want to keep
 the final leaderboard.
@@ -339,11 +341,22 @@ for it, which is faster than matching a symptom below. The table stays as the re
 
 ### Screenshot verification overlay
 
-Before the event, optionally enable **Show Verification Overlay** in Bingo with Dink Notifications and enter the
-organizer-provided **Bingo Verification Code**. The overlay stays visible until disabled and
-shows the player's current local date, time, time zone, and event code. Update the code for
-each bingo; a blank code is visibly labeled `Not configured`.
+**Organizer:** put a short code in `verification_code` on the `Config` tab, up to 24 characters.
+Choose a new one for each event. Players see a change after their next board refresh. It is shown to
+every player and in public screenshots, so never use a token or password.
 
-The code is a coordination aid and is not tamper-proof. Each player types it into their own
-settings, and the time comes from their own computer. A code supplied by the backend is tracked in
-[#50](https://github.com/jastee07/dink-bingo/issues/50).
+**Player:** enable **Show Verification Overlay** in Bingo with Dink Notifications. There is no code
+to enter. The overlay stays visible until disabled and shows your current local date, time, time
+zone, and the organizer's code.
+
+| Overlay says | Meaning |
+| --- | --- |
+| `Waiting for the board` | No board has loaded, so there is no code yet |
+| `Not configured` | The organizer has not set a code |
+| `Not current - refresh failed` under the code | The last board refresh failed, so the organizer may have changed the code since |
+
+If the organizer's script is too old to supply a code, the overlay shows what you typed into
+**Verification Code (old backends)** instead. That setting is ignored otherwise.
+
+The code is a coordination aid and is not tamper-proof: a screenshot can be edited, and the time
+comes from the player's own computer.

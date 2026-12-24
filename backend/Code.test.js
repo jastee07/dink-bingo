@@ -2135,6 +2135,12 @@ assert.strictEqual(healthy.snapshot(), healthyBefore, "validation changes no eve
     "WARNING", "Config", 7, "event_name"],
   ["event name read as a date", t => t.Config.push(["event_name", claimedOn]),
     "WARNING", "Config", 7, "event_name"],
+  ["admin token as the code", t => t.Config.push(["verification_code", ADMIN_TOKEN]),
+    "ERROR", "Config", 7, "verification_code"],
+  ["oversized code", t => t.Config.push(["verification_code", "x".repeat(25)]),
+    "WARNING", "Config", 7, "verification_code"],
+  ["code read as a date", t => t.Config.push(["verification_code", claimedOn]),
+    "WARNING", "Config", 7, "verification_code"],
   ["retired announce flag", t => t.Config.push(["announce_from_backend", true]),
     "WARNING", "Config", 7, "announce_from_backend"]
 ].forEach(([label, change, severity, sheetName, row, field]) => {
@@ -2234,6 +2240,7 @@ assert.notStrictEqual(fresh.config("event_id")[0], EVENT_ID, "a new event has a 
 assert(!fresh.config("token").concat(fresh.config("admin_token"))
   .includes(fresh.config("event_id")[0]), "the event id is not a credential");
 assert.deepStrictEqual(fresh.config("event_name"), [""], "the old name is not carried over");
+assert.deepStrictEqual(fresh.config("verification_code"), [""], "nor is the old code");
 const newTokens = fresh.config("token").concat(fresh.config("admin_token"));
 assert.strictEqual(newTokens.length, 3);
 assert.strictEqual(newTokens[0], newTokens[1], "a duplicate row cannot keep an old token");
@@ -2391,6 +2398,22 @@ assert.strictEqual(strict.rows("Claims").length, 3);
   old.context[helper]();
   assert.deepStrictEqual(old.config("event_id"), [generated], helper + " keeps an existing id");
 });
+
+// The verification code (#50) comes from Config, bounded, and is never a credential.
+const codeFor = value => boardOf(worldWith(t => {
+  if (value !== undefined) t.Config.push(["verification_code", value]);
+})).verificationCode;
+[
+  ["SUMMER26", "SUMMER26"], ["  Red \n Fox ", "Red Fox"], [2026, "2026"], ["", ""],
+  [undefined, ""], ["x".repeat(500), "x".repeat(24)], [claimedOn, ""],
+  [PLAYER_TOKEN, ""], ["code " + ADMIN_TOKEN, ""]
+].forEach(([configured, sent]) => {
+  assert.strictEqual(codeFor(configured), sent, "verification_code " + configured);
+});
+const recoded = worldWith(t => t.Config.push(["verification_code", "FIRST"]));
+recoded.tabs.get("Config").cells[6][1] = "SECOND";
+assert.strictEqual(boardOf(recoded).verificationCode, "SECOND", "an edit shows on the next board");
+assert.strictEqual(boardOf(recoded, { token: "wrong" }).verificationCode, undefined);
 
 // Neither tool is reachable from the public web app.
 const publicSource = code.slice(code.indexOf("function doGet"), code.indexOf("function handleBoard"));

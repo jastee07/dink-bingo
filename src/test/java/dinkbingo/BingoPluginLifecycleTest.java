@@ -189,6 +189,32 @@ class BingoPluginLifecycleTest {
         order.verify(panel).markRefreshSucceeded();
     }
 
+    /** The overlay shows whatever the board says, marked once that can no longer be confirmed. */
+    @Test
+    void theOverlayFollowsTheBoardAndItsFreshness() throws Exception {
+        BingoBoard board = board("Team One", "event-one-0123");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(board)),
+            CompletableFuture.completedFuture(BoardResult.unreachable()),
+            CompletableFuture.completedFuture(BoardResult.rejected("bad_token")),
+            CompletableFuture.completedFuture(BoardResult.of(board)));
+        GameStateChanged loggedOut = new GameStateChanged();
+        loggedOut.setGameState(GameState.LOGIN_SCREEN);
+
+        plugin.startUp();
+        plugin.refreshBoard();
+        plugin.refreshBoard();
+        plugin.refreshBoard();
+        plugin.onGameStateChanged(loggedOut);
+
+        InOrder order = inOrder(verificationOverlay);
+        order.verify(verificationOverlay).clearEvent();
+        order.verify(verificationOverlay).showEvent(board.getEvent(), false);
+        order.verify(verificationOverlay, times(2)).showEvent(board.getEvent(), true);
+        order.verify(verificationOverlay).showEvent(board.getEvent(), false);
+        order.verify(verificationOverlay).clearEvent();
+    }
+
     /** Logging out clears the board, but not the memory of which event it was. */
     @Test
     void anEventThatChangedWhileLoggedOutIsStillNoticed() throws Exception {

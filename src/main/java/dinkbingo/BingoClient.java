@@ -147,7 +147,8 @@ public class BingoClient {
                 ));
             }
             return BoardResult.of(new BingoBoard(res.getTeam(), tiles, res.isEventOpen(),
-                EventInfo.of(res.getEventId(), res.getEventName(), res.getApiVersion())));
+                EventInfo.of(res.getEventId(), res.getEventName(), res.getApiVersion(),
+                    res.getVerificationCode())));
         });
     }
 

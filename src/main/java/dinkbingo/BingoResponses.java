@@ -41,6 +41,9 @@ public class BingoResponses {
         String eventId;
         @Nullable
         String eventName;
+        /** "" when the organizer set none; null from a backend that has no such setting. */
+        @Nullable
+        String verificationCode;
         @Nullable
         String team;
         int remaining;

@@ -360,6 +360,7 @@ public class BingoPlugin extends Plugin {
             boardLoaded = true;
             fetchState = SystemStatus.Fetch.LOADED;
             lastBackendError = null;
+            verificationOverlay.showEvent(board.getEvent(), false);
             // Re-enables detection if an earlier refusal suspended it.
             detector.setBoard(board);
             // Only reached for a lifecycle-current refresh, so a stale completion from an
@@ -373,6 +374,9 @@ public class BingoPlugin extends Plugin {
             fetchState = backendError != null
                 ? SystemStatus.Fetch.REJECTED : SystemStatus.Fetch.UNREACHABLE;
             lastBackendError = backendError;
+            if (boardLoaded) {
+                verificationOverlay.showEvent(currentBoard.getEvent(), true);
+            }
             boolean busy = BingoErrors.isBusy(backendError);
             if (backendError != null && !busy) {
                 // An explicit refusal -- a rotated token, a redeployed script, a broken
@@ -492,6 +496,7 @@ public class BingoPlugin extends Plugin {
             lastBackendError = null;
             fetchState = SystemStatus.Fetch.NOT_CHECKED;
             fetchStateBeforeCheck = SystemStatus.Fetch.NOT_CHECKED;
+            verificationOverlay.clearEvent();
         }
     }
 

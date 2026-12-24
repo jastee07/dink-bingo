@@ -74,6 +74,8 @@ var UNVERSIONED_CLIENT = 2;
 // Config values that are sent to players are plain text and bounded.
 var EVENT_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9-]{7,63}$/;
 var EVENT_NAME_MAX_LENGTH = 60;
+// Short enough to fit on one line of the overlay. The client applies the same limit.
+var VERIFICATION_CODE_MAX_LENGTH = 24;
 
 // ---------------------------------------------------------------------------
 // Entry points
@@ -165,6 +167,8 @@ function handleBoard(params) {
     minClientApiVersion: MIN_CLIENT_API_VERSION,
     eventId: eventIdOf(cfg),
     eventName: publicConfigText(cfg, 'event_name', EVENT_NAME_MAX_LENGTH),
+    // Always sent, so a blank code is not mistaken for a script that has no such setting.
+    verificationCode: publicConfigText(cfg, 'verification_code', VERIFICATION_CODE_MAX_LENGTH),
     team: team,
     remaining: team ? remaining : catalog.tiles.length,
     total: catalog.tiles.length,
@@ -1313,7 +1317,7 @@ var FINDING_WARNING = 'WARNING';
 var MIN_TOKEN_LENGTH = 16;
 
 // Config rows whose values are sent to players. They must never hold a credential.
-var PUBLIC_CONFIG_KEYS = ['event_id', 'event_name'];
+var PUBLIC_CONFIG_KEYS = ['event_id', 'event_name', 'verification_code'];
 
 // Config rows that older versions read. The webhook is a live credential nothing uses.
 var RETIRED_CONFIG_KEYS = ['discord_webhook', 'announce_from_backend'];
@@ -1705,6 +1709,7 @@ function inspectConfig(table, now, findings) {
 
   inspectEventId(entries, findings);
   inspectPublicText(entries, 'event_name', EVENT_NAME_MAX_LENGTH, findings);
+  inspectPublicText(entries, 'verification_code', VERIFICATION_CODE_MAX_LENGTH, findings);
 
   var start = inspectBoundary(entries.event_start, 'event_start', findings);
   var end = inspectBoundary(entries.event_end, 'event_end', findings);
@@ -1894,8 +1899,8 @@ var RESET_DRAIN_MS = LOCK_TIMEOUT_MS + 5000;
  * Archive the finished event and leave the sheet empty for the next one.
  *
  * Claims, Attempts, and Audit are copied to dated tabs, checked against the originals, and
- * only then cleared. Both tokens and the event id are replaced, and the event name and window are
- * blanked. Items and Teams
+ * only then cleared. Both tokens and the event id are replaced, and the event name, code, and
+ * window are blanked. Items and Teams
  * are left alone. Run from the Apps Script editor; the confirmation opens in the spreadsheet.
  */
 function startNewEvent() {
@@ -1904,7 +1909,7 @@ function startNewEvent() {
   var answer = ui.prompt('Start a new event?',
     'This copies Claims, Attempts, and Audit to dated archive tabs and clears the live ones, ' +
     'replaces both tokens and event_id so every player is disconnected, and blanks ' +
-    'event_name, event_start, and event_end. Items and Teams are not changed.\n\nType ' + NEW_EVENT_PHRASE + ' to continue.',
+    'event_name, verification_code, event_start, and event_end. Items and Teams are not changed.\n\nType ' + NEW_EVENT_PHRASE + ' to continue.',
     ui.ButtonSet.OK_CANCEL);
   if (answer.getSelectedButton() !== ui.Button.OK ||
       String(answer.getResponseText()).trim().toUpperCase() !== NEW_EVENT_PHRASE) {
@@ -1929,7 +1934,7 @@ function startNewEvent() {
     (result.leaderboardReady ? '' :
       '\n\nThe Leaderboard could not be refreshed. Run refreshLeaderboard().') +
     '\n\nNext:\n1. Update Items and Teams.\n' +
-    '2. Set event_name, event_start, and event_end in Config. While the dates are blank the event is open.\n' +
+    '2. Set event_name, verification_code, event_start, and event_end in Config. While the dates are blank the event is open.\n' +
     '3. Run validateEvent().\n' +
     '4. Send players the new token from Config. The /exec URL has not changed.');
 }
@@ -1955,6 +1960,7 @@ function resetEventLocked(now) {
     // With the tokens, so no claim is ever checked against a new token and the old event.
     setConfigValue(cfg, 'event_id', Utilities.getUuid());
     setConfigValue(cfg, 'event_name', '');
+    setConfigValue(cfg, 'verification_code', '');
     SpreadsheetApp.flush();
     Utilities.sleep(RESET_DRAIN_MS);
 
@@ -2046,7 +2052,7 @@ function setConfigValue(sh, key, value) {
  * every connected player's claims belong to a different event.
  */
 function ensureEventMetadata(sh) {
-  var defaults = { event_id: Utilities.getUuid(), event_name: '' };
+  var defaults = { event_id: Utilities.getUuid(), event_name: '', verification_code: '' };
   for (var key in defaults) {
     var row = configRow(sh, key);
     if (!row) {
@@ -2055,7 +2061,7 @@ function ensureEventMetadata(sh) {
     }
     var cell = sh.getRange(row, 2);
     if (String(cell.getValue()).trim() !== '') continue;
-    // Text, so Sheets does not turn a name such as "2026-01" into a date.
+    // Text, so Sheets keeps "0042" as typed and does not turn "2026-01" into a date.
     cell.setNumberFormat('@');
     if (defaults[key] !== '') cell.setValue(defaults[key]);
   }

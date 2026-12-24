@@ -175,7 +175,7 @@ drop. It is rate limited to one test every 30 seconds.
 | Include PK Loot | off | Whether items taken from other players can claim a tile |
 | Send Screenshot | on | Asks Dink to attach proof; Dink's own *Send Image* policy can still override |
 | Show Verification Overlay | off | Keeps the current local date, time, time zone, and bingo code visible in the game view |
-| Bingo Verification Code | *(blank)* | Organizer-provided code displayed in the overlay; update it for each bingo |
+| Verification Code (old backends) | *(blank)* | Only used when the event's backend is too old to supply the code; ignored otherwise |
 | Bingo Webhook Override | *(blank)* | Send claims to a specific Discord webhook instead of Dink's default. A value that is not HTTPS is ignored, and **System check** says so. Setting it asks for confirmation, because screenshots and your RSN are sent to that Discord URL via Dink. |
 | Progress Message | see config | Used for every distinct item accepted before completion |
 | Completion Message | see config | Used when a contribution reaches the tile threshold |
@@ -188,14 +188,14 @@ using **Send Screenshot** and **Bingo Webhook Override** exactly as a real claim
 
 ### Screenshot verification overlay
 
-Enable **Show Verification Overlay** and enter the organizer-provided **Bingo Verification
-Code** before the event. The overlay remains visible in the game view and shows the player's
-current local date, time, time zone, and event code, so Dink includes them in screenshots.
-Change the code whenever the organizer starts a new bingo. A blank code is shown as
-`Not configured` rather than being silently omitted.
+Enable **Show Verification Overlay** before the event. The overlay remains visible in the game view
+and shows the player's current local date, time, time zone, and event code, so Dink includes them in
+screenshots. The code comes from `verification_code` on the organizer's `Config` tab, so every player
+sees the same one and nobody types it. A blank code is shown as `Not configured`, and a code whose
+board could not be refreshed is marked as not current.
 
-The overlay is a coordination aid and is not tamper-proof: the code comes from the player's own
-settings and the time from their own computer.
+The overlay is a coordination aid and is not tamper-proof: a screenshot can be edited, and the time
+comes from the player's own computer.
 
 ## How detection works
 
@@ -299,8 +299,8 @@ to check that the loot happened.
 The Dink screenshot is the evidence. If prizes or rankings matter, match each `Claims` row to its
 Discord post, and ask the player about any row that has none. A missing post is not proof of
 cheating either: Dink may be misconfigured, or the client may have closed before the post went out.
-The verification code in a screenshot helps you match it to the event, but players enter it
-themselves. A code supplied by the backend is tracked in [#50](https://github.com/jastee07/dink-bingo/issues/50).
+The verification code in a screenshot helps you match it to the event, but every player can see it
+and a screenshot can be edited.
 
 For a friendly clan event this is the right trade-off. If you need more, move the backend off
 Apps Script and issue per-player tokens.

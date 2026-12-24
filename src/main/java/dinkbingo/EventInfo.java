@@ -25,8 +25,13 @@ public class EventInfo {
 
     private static final Pattern ID = Pattern.compile("[A-Za-z0-9-]{1,64}");
 
+    /** One line of the overlay. The backend applies the same limit. */
+    static final int MAX_CODE_LENGTH = 24;
+
+    private static final Pattern UNDISPLAYABLE = Pattern.compile("[\\p{C}\\s\\p{Z}<>&&[^\\p{Cs}]]+");
+
     /** A board from a backend that predates event identity. */
-    public static final EventInfo UNIDENTIFIED = new EventInfo(null, "", UNVERSIONED);
+    public static final EventInfo UNIDENTIFIED = new EventInfo(null, "", UNVERSIONED, null);
 
     /** Null when the backend did not name one. */
     @Nullable
@@ -37,11 +42,41 @@ public class EventInfo {
 
     int apiVersion;
 
+    /**
+     * The organizer's code for the overlay: "" when none is set, null when the backend has no
+     * such setting.
+     */
+    @Nullable
+    String verificationCode;
+
     static EventInfo of(@Nullable String id, @Nullable String name, int apiVersion) {
+        return of(id, name, apiVersion, null);
+    }
+
+    static EventInfo of(
+        @Nullable String id, @Nullable String name, int apiVersion, @Nullable String code
+    ) {
         return new EventInfo(
             id != null && ID.matcher(id).matches() ? id : null,
             name == null ? "" : BingoErrors.summarize(name),
-            apiVersion > 0 ? apiVersion : UNVERSIONED);
+            apiVersion > 0 ? apiVersion : UNVERSIONED,
+            code == null ? null : displayCode(code));
+    }
+
+    /**
+     * A code reduced to one short line of plain text.
+     * <p>
+     * The overlay reads {@code <col=...>} as markup, so angle brackets are dropped along with
+     * control and invisible formatting characters.
+     */
+    static String displayCode(String code) {
+        String text = UNDISPLAYABLE.matcher(code).replaceAll(" ").trim();
+        if (text.length() <= MAX_CODE_LENGTH) {
+            return text;
+        }
+        int end = Character.isHighSurrogate(text.charAt(MAX_CODE_LENGTH - 1))
+            ? MAX_CODE_LENGTH - 1 : MAX_CODE_LENGTH;
+        return text.substring(0, end).trim();
     }
 
     /** Whether the backend can tell its events apart at all. */

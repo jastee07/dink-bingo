@@ -228,18 +228,21 @@ class BingoClientTest {
         // This response names no version, as one from an older deployment does not.
         assertNull(board.getEvent().getId());
         assertFalse(board.getEvent().isVersioned());
+        assertNull(board.getEvent().getVerificationCode());
     }
 
     @Test
     void readsTheEventTheBoardBelongsTo() throws Exception {
         server.enqueue(json("{\"status\":\"ok\",\"apiVersion\":3,\"minClientApiVersion\":2,"
-            + "\"eventId\":\"event-one-0123\",\"eventName\":\"Winter\\nBingo\",\"tiles\":[]}"));
+            + "\"eventId\":\"event-one-0123\",\"eventName\":\"Winter\\nBingo\","
+            + "\"verificationCode\":\"\",\"tiles\":[]}"));
 
         EventInfo event = client.fetchBoard("Jake").get(5, TimeUnit.SECONDS).getBoard().getEvent();
 
         assertEquals("event-one-0123", event.getId());
         assertEquals("Winter Bingo", event.getName());
         assertTrue(event.isVersioned());
+        assertEquals("", event.getVerificationCode(), "blank is not the same as unsupported");
     }
 
     /** A newer backend may load a board this client would misread, so its minimum is honoured. */
