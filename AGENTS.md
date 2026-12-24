@@ -46,7 +46,8 @@ with a reversible test tile separately when the change affects the Dink handoff.
   shared by the sidebar and the claim chat line so the two cannot drift.
 - `BingoResponses.java`, `BingoBoard.java`, `BingoItem.java`, `BoardResult.java`: wire and view models.
 - `src/test/java/dinkbingo/`: focused JUnit/Mockito tests plus the side-loaded client main.
-- `backend/Code.gs`: Apps Script backend and spreadsheet schema.
+- `backend/Code.gs`: Apps Script backend and spreadsheet schema, plus the organizer's editor-only
+  functions: `setupSheet`, `validateEvent`, `startNewEvent`, and the upgrade helpers.
 - `backend/README.md`: organizer deployment and destructive claim smoke tests.
 - `SETUP.md`: event/player runbook and coverage limits.
 - `run-dev.sh`: builds and launches a side-loaded RuneLite client.
@@ -150,6 +151,12 @@ authorization and a reversible test tile/team.
   or Audit.
 - Never call `UrlFetchApp` from the backend. Announcements belong to the client, which is the
   only side that can screenshot the drop.
+- Never make an organizer function reachable from `doGet` or `doPost`. `validateEvent` writes only
+  to its own `Validation` tab and never reports a Config value.
+- `startNewEvent` clears nothing until every archive copy has been compared with its original, and
+  holds the script lock for longer than `LOCK_TIMEOUT_MS` after replacing the tokens. Claims check
+  the token before they wait for the lock, so a shorter hold lets an old drop into the new event.
+- When a request-path validation rule changes, update the matching `inspect*` function in `Code.gs`.
 - Canonicalize item IDs before matching.
 - Preserve the raw RuneLite loot-event paths and per-item dedupe; Dink's own loot thresholds
   must not control bingo detection.
