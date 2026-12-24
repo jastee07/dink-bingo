@@ -15,6 +15,7 @@ import net.runelite.client.ui.overlay.OverlayManager;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockitoAnnotations;
 
@@ -25,6 +26,7 @@ import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -38,6 +40,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.atLeastOnce;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.never;
@@ -205,6 +208,82 @@ class BingoPluginLifecycleTest {
         verify(detector).setBoard(current);
         verify(panel, never()).render(stale, true, BoardView.NAMED_TILES, false);
         verify(panel).render(current, true, BoardView.NAMED_TILES, false);
+    }
+
+    /**
+     * The race the coalescing test above cannot reach: the older completion has already been
+     * accepted and is writing its outcome when a newer refresh is requested on another thread.
+     * The newer outcome must be the last one written, whichever thread gets there first.
+     */
+    @Test
+    void aRefreshRequestedWhileAnOlderOneIsApplyingIsTheOneThatStays() throws Exception {
+        BingoBoard older = board("Older Team");
+        BingoBoard newer = board("Newer Team");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(older)),
+            CompletableFuture.completedFuture(BoardResult.of(newer)));
+        Thread racer = raceWhileApplying(older, () -> plugin.refreshBoard());
+
+        plugin.startUp();
+        join(racer);
+
+        InOrder order = inOrder(detector, panel);
+        order.verify(detector).setBoard(older);
+        order.verify(panel).render(older, true, BoardView.NAMED_TILES, false);
+        order.verify(detector).setBoard(newer);
+        order.verify(panel).markRefreshSucceeded();
+        order.verify(panel).render(newer, true, BoardView.NAMED_TILES, false);
+        order.verify(panel, never()).markRefreshSucceeded();
+    }
+
+    /** A board from before a logout must not come back over the reset the logout performed. */
+    @Test
+    void aLogoutWhileABoardIsApplyingLeavesNoBoardBehind() throws Exception {
+        BingoBoard older = board("Older Team");
+        when(bingoClient.fetchBoard("Jake")).thenReturn(
+            CompletableFuture.completedFuture(BoardResult.of(older)));
+        GameStateChanged loggedOut = new GameStateChanged();
+        loggedOut.setGameState(GameState.LOGIN_SCREEN);
+        Thread racer = raceWhileApplying(older, () -> plugin.onGameStateChanged(loggedOut));
+
+        plugin.startUp();
+        join(racer);
+
+        InOrder order = inOrder(detector, panel);
+        order.verify(detector).setBoard(older);
+        order.verify(panel).markRefreshSucceeded();
+        order.verify(panel).render(older, true, BoardView.NAMED_TILES, false);
+        order.verify(detector).reset();
+        order.verify(panel).resetFreshness();
+
+        // With no board held, a view change has nothing to redraw.
+        plugin.onConfigChanged(configChanged("boardView"));
+        verify(panel, times(1)).render(older, true, BoardView.NAMED_TILES, false);
+    }
+
+    /**
+     * Runs {@code work} on another thread from inside the write of {@code applying}, and lets
+     * the write continue only once that thread has either finished or is waiting its turn.
+     */
+    private Thread raceWhileApplying(BingoBoard applying, Runnable work) {
+        Thread racer = new Thread(work, "refresh-racer");
+        racer.setDaemon(true);
+        doAnswer(invocation -> {
+            racer.start();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+            while (racer.getState() != Thread.State.BLOCKED
+                && racer.getState() != Thread.State.TERMINATED) {
+                assertTrue(System.nanoTime() < deadline, "the racing thread never settled");
+                Thread.sleep(1);
+            }
+            return null;
+        }).when(detector).setBoard(applying);
+        return racer;
+    }
+
+    private static void join(Thread racer) throws InterruptedException {
+        racer.join(TimeUnit.SECONDS.toMillis(10));
+        assertEquals(Thread.State.TERMINATED, racer.getState());
     }
 
     @Test
