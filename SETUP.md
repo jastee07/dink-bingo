@@ -35,6 +35,10 @@ config. Total player-side effort is about a minute.
    organizer fixes it. `required_count` must be a whole number from 1 through the number of
    distinct options. Quantities do not count: one drop of two blue dyes is still one distinct
    option.
+
+   To load the board from a CSV or JSON file, reload the spreadsheet and choose **Bingo → Import
+   board…**. It shows what will change and keeps a backup before replacing anything. See
+   [Importing a board](backend/README.md#importing-a-board).
 5. **`Teams` tab** — one row per player: `rsn`, `team`. This is the only place team membership
    lives. RSNs are matched case-insensitively with `_` treated as a space and runs of
    separators collapsed, so `Zezima`, `zez ima`, and `Zez__Ima` are all the same player.
@@ -126,7 +130,11 @@ Keep `admin_token` and the editable Sheet URL to yourself.
   about any row that has none. A post can also be missing for innocent reasons, such as a
   misconfigured Dink or a client that closed too early. See
   [what a claim proves](README.md#what-a-claim-proves).
-- To remove one credited item and reduce progress:
+- To correct a claim, choose **Bingo → Correct claims…** in the spreadsheet. Find the team, tile,
+  item, or player, then remove one item or reopen the whole tile. It shows the result and asks before
+  changing anything. See [Correcting claims](backend/README.md#correcting-claims).
+- The same corrections work without the spreadsheet, using the admin token. These do not ask for
+  confirmation. To remove one credited item and reduce progress:
   ```bash
   curl -sL -X POST "$URL" -H 'Content-Type: application/json' \
     -d '{"action":"unclaim","admin_token":"'"$ADMIN_TOKEN"'","team":"Team One","tile_id":"26807","item_id":26809}'
@@ -148,7 +156,8 @@ connection was down. They count, and the standings can change until then. Each o
 
 **Check every late claim before announcing a winner.** The drop time comes from the player's own
 computer and cannot be verified, and the screenshot was taken when the claim arrived. Ask the player
-for the picture their client saved at the drop. To remove a claim, use the unclaim commands above.
+for the picture their client saved at the drop. To remove a claim, use
+**Bingo → Correct claims…**.
 
 A drop that arrives too late to count is still written down. Look in `Audit` for notes starting with
 `NOT COUNTED`: each gives the player, item, reported drop time, and reason. No points or progress are
@@ -365,7 +374,7 @@ for it, which is faster than matching a symptom below. The table stays as the re
 | **Test Dink** arrives without a screenshot | **Send Screenshot** is off, Dink's *External Plugin Requests > Send Image* is set to `Never`, or you are not logged in. |
 | **Test Dink** button is greyed out | A test was sent in the last 30 seconds. |
 | Every claim fails silently | Deployment is not *Who has access: Anyone*. The client log names this explicitly. |
-| Contribution credited to the wrong team | Use item-level or whole-tile admin unclaim above, then fix the `Teams` tab. |
+| Contribution credited to the wrong team | Remove it with **Bingo → Correct claims…**, then fix the `Teams` tab. |
 | Chat says "Event token rejected" | The plugin's **Event Token** does not match `token` on the `Config` tab. The drop is saved and is claimed once the token is fixed. |
 | Chat says "Too many claims were sent" | More than 30 new claims arrived for that player within 10 minutes. The drop is saved and tried again after about 10 minutes. Normal play should not reach this, so check `Audit`: someone else may be using the event token. |
 | Chat says "could not use that claim id" | The backend refused the id's format. The plugin's own ids are always valid, so tell the organizer if it repeats. |
@@ -378,7 +387,7 @@ for it, which is faster than matching a symptom below. The table stays as the re
 | Sidebar says "saved for another event" | A saved claim belongs to a different event or character, so it is not sent here. Go back to that event's **Backend URL** and **Event Token**, log in on that character, or press **Discard**. |
 | Chat says "too many claims are waiting" | 25 claims are already saved, so this one was not. Tell the organizer. Discard old claims that no longer matter. |
 | **Activity** or **Standings** tab says it is unavailable | The backend was deployed before these views existed. The organizer needs to paste the current `Code.gs` and deploy a new version. The board and claims are unaffected. |
-| Panel says "Backend error: Claims row N ..." | A `Claims` row credits a tile or item that `Items` no longer lists, usually a manual edit or a mid-event rename. The `Leaderboard` tab's **Claims integrity** cell shows the same thing. Restore the tile/option in `Items`, or remove the row with admin unclaim. Board loads and claims both fail until it is fixed. |
+| Panel says "Backend error: Claims row N ..." | A `Claims` row credits a tile or item that `Items` no longer lists, usually a manual edit or a mid-event rename. The `Leaderboard` tab's **Claims integrity** cell shows the same thing. Restore the tile/option in `Items`, or remove the row with **Bingo → Correct claims…**. Board loads and claims both fail until it is fixed. |
 
 ### Screenshot verification overlay
 

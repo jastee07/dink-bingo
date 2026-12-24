@@ -14,7 +14,8 @@
  *
  * Run `setupSheet()` once from the editor to create the tabs.
  * `validateEvent()` checks the configuration and `startNewEvent()` archives a finished event;
- * both run from the editor only.
+ * both run from the editor only. `importBoard()` replaces Items from CSV or JSON and
+ * `correctClaims()` removes claims; both are also in the spreadsheet's Bingo menu.
  */
 
 var SHEET_ITEMS = 'Items';
@@ -556,20 +557,8 @@ function handleUnclaim(params) {
   }
 
   try {
-    var sh = sheet(SHEET_CLAIMS);
-    var values = textValues(sh.getDataRange().getValues());
-    var columns = requireColumns(values[0], SHEET_CLAIMS, ['team', 'tile_id', 'item_id']);
-    var removed = 0;
-    for (var r = values.length - 1; r >= 1; r--) {
-      var rowItemId = parseInt(values[r][columns.item_id], 10);
-      if (String(values[r][columns.team]).trim() === team &&
-          String(values[r][columns.tile_id]).trim() === tileId &&
-          (requestedItemId == null || rowItemId === requestedItemId)) {
-        sh.deleteRow(r + 1);
-        removed++;
-      }
-    }
-    if (!removed) {
+    var plan = planUnclaim(team, tileId, requestedItemId);
+    if (!plan.removing.length) {
       return json({
         status: 'not_claimed',
         team: team,
@@ -577,30 +566,107 @@ function handleUnclaim(params) {
         itemId: requestedItemId
       });
     }
-
-    SpreadsheetApp.flush();
-    var catalog = readTiles();
-    var tile = catalog.byTileId[tileMapKey(tileId)];
-    // Deliberately unvalidated. Admin unclaim is how an organizer removes an orphaned or
-    // mistyped contribution, so it has to keep working while other Claims rows still fail
-    // validation. The requested rows are already deleted above; this only recomputes state.
-    var claims = readClaims();
-    var state = getClaimState(claims, team, tileId);
-    auditLocked('ADMIN', requestedItemId, 'unclaimed', params,
-      'team ' + team + ', tile ' + tileId + ', removed ' + removed);
-    return json({
-      status: 'unclaimed',
-      team: team,
-      tileId: tileId,
-      itemId: requestedItemId,
-      removed: removed,
-      progress: state.contributions.length,
-      required: tile ? tile.required : 0,
-      complete: tile ? tileComplete(tile, state) : false
-    });
+    return json(unclaimLocked(plan, 'ADMIN', params));
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Work out what removing one item, or the whole tile when itemId is null, would do. Reads only.
+ *
+ * Deliberately does not validate Claims or Items. Unclaim is how an organizer removes an
+ * orphaned or mistyped contribution, so it has to keep working while rows fail validation.
+ */
+function planUnclaim(team, tileId, itemId) {
+  var sh = sheet(SHEET_CLAIMS);
+  var values = textValues(sh.getDataRange().getValues());
+  var columns = requireColumns(values[0], SHEET_CLAIMS, ['team', 'tile_id', 'item_id']);
+  var tile = null;
+  try {
+    tile = readTiles().byTileId[tileMapKey(tileId)] || null;
+  } catch (err) {
+    // Only the reported threshold depends on Items.
+  }
+
+  var plan = {
+    sheet: sh, values: values, columns: columns, team: team, tileId: tileId, itemId: itemId,
+    tile: tile, required: tile ? tile.required : 0, removing: [], before: 0, after: 0
+  };
+  var held = {};
+  var kept = {};
+  for (var r = 1; r < values.length; r++) {
+    if (String(values[r][columns.team]).trim() !== team ||
+        String(values[r][columns.tile_id]).trim() !== tileId) continue;
+    var rowItemId = parseInt(values[r][columns.item_id], 10);
+    var remove = itemId == null || rowItemId === itemId;
+    if (remove) plan.removing.push({ row: r + 1, cells: values[r] });
+    if (isNaN(rowItemId)) continue;
+    if (!held[rowItemId]) plan.before++;
+    held[rowItemId] = true;
+    if (!remove && !kept[rowItemId]) {
+      kept[rowItemId] = true;
+      plan.after++;
+    }
+  }
+  return plan;
+}
+
+/** Remove the planned rows and audit it. The caller holds the lock it made the plan under. */
+function unclaimLocked(plan, actor, payload) {
+  var deleted = [];
+  try {
+    // Bottom up, so each deletion leaves the row numbers above it alone.
+    for (var i = plan.removing.length - 1; i >= 0; i--) {
+      plan.sheet.deleteRow(plan.removing[i].row);
+      deleted.unshift(plan.removing[i]);
+    }
+    SpreadsheetApp.flush();
+  } catch (err) {
+    restoreClaims(plan, deleted, err);
+  }
+
+  auditLocked(actor, plan.itemId, 'unclaimed', payload,
+    'team ' + plan.team + ', tile ' + plan.tileId + ', removed ' + plan.removing.length +
+    ', progress ' + plan.after + '/' + (plan.required || '?'));
+  return {
+    status: 'unclaimed',
+    team: plan.team,
+    tileId: plan.tileId,
+    itemId: plan.itemId,
+    removed: plan.removing.length,
+    progress: plan.after,
+    required: plan.required,
+    complete: !!plan.tile && plan.after >= plan.required
+  };
+}
+
+/** Put back the rows a failed removal had already deleted, then report the original failure. */
+function restoreClaims(plan, deleted, cause) {
+  var reason = cause && cause.message || cause;
+  var intact = function() {
+    return JSON.stringify(textValues(plan.sheet.getDataRange().getValues())) ===
+      JSON.stringify(plan.values);
+  };
+  try {
+    // A deletion can fail without having happened, and a second copy would stop the event.
+    if (!intact()) {
+      deleted.forEach(function(entry) {
+        plan.sheet.insertRowAfter(entry.row - 1);
+        plan.sheet.getRange(entry.row, 1, 1, entry.cells.length)
+          .setValues([entry.cells.map(function(cell, column) {
+            if (typeof cell !== 'string' || !cell) return cell;
+            return column === plan.columns.tile_id ? sheetText(cell) : "'" + cell;
+          })]);
+      });
+      SpreadsheetApp.flush();
+      if (!intact()) throw new Error('the rows differ');
+    }
+  } catch (err) {
+    throw new Error('The correction failed partway. Check the Claims rows for ' + plan.team +
+      ' against File > Version history. ' + reason);
+  }
+  throw new Error('The correction failed and Claims was left as it was. ' + reason);
 }
 
 // ---------------------------------------------------------------------------
@@ -1657,9 +1723,13 @@ function inspectSchema(findings) {
   return tables;
 }
 
-/** Report every Items problem. Returns the tiles that could be read, for checking Claims. */
+/**
+ * Report every Items problem. Returns the tiles that could be read, for checking Claims.
+ * An imported table brings its own rowRef, because its rows are lines or paths in a file.
+ */
 function inspectItems(table, findings) {
   var values = table.values;
+  var rowRef = table.rowRef || function(row) { return 'row ' + row; };
   var columns = table.columns;
   var tiles = {};
   var order = [];
@@ -1687,7 +1757,7 @@ function inspectItems(table, findings) {
         'Enter the canonical OSRS item id from the wiki.');
     } else if (itemRows[itemId]) {
       itemsError(findings, row, 'item_id',
-        'item_id ' + itemId + ' is already listed on row ' + itemRows[itemId] + '.',
+        'item_id ' + itemId + ' is already listed on ' + rowRef(itemRows[itemId]) + '.',
         'Keep one row for each item id.');
     } else {
       itemRows[itemId] = row;
@@ -1711,7 +1781,7 @@ function inspectItems(table, findings) {
     var tile = tiles[key];
     if (!tile) {
       tile = tiles[key] = {
-        id: tileId, row: row, name: tileName, points: points, required: required,
+        id: tileId, row: row, ref: rowRef(row), name: tileName, points: points, required: required,
         requiredValid: requiredValid, items: {}, optionCount: 0, unreadable: false
       };
       order.push(tile);
@@ -1756,7 +1826,7 @@ function itemsError(findings, row, field, problem, fix) {
 
 function inconsistentTile(findings, row, field, tile) {
   itemsError(findings, row, field,
-    field + ' differs from row ' + tile.row + ', which has the same tile_id "' + tile.id + '".',
+    field + ' differs from ' + tile.ref + ', which has the same tile_id "' + tile.id + '".',
     'Repeat the same ' + field + ' on every row of the tile, or give this row its own tile_id.');
 }
 
@@ -2321,6 +2391,895 @@ function configRow(sh, key) {
   }
   return 0;
 }
+
+// ---------------------------------------------------------------------------
+// organizer tools: spreadsheet menu
+// ---------------------------------------------------------------------------
+
+/** Runs when the spreadsheet opens. It may only build the menu: it has no other permission. */
+function onOpen() {
+  SpreadsheetApp.getUi().createMenu('Bingo')
+    .addItem('Import board…', 'importBoard')
+    .addItem('Correct claims…', 'correctClaims')
+    .addToUi();
+}
+
+// The pages below are fixed text. Sheet values and pasted input reach them only through
+// google.script.run and are shown with textContent, because claim fields come from players.
+var PAGE_STYLE = '<base target="_top"><style>' +
+  'body{font:13px Arial,sans-serif;margin:12px;color:#202124}' +
+  'textarea,input[type=search]{width:100%;box-sizing:border-box;font:inherit}' +
+  'textarea{height:220px;font-family:monospace;white-space:pre}' +
+  'button{margin:6px 6px 6px 0;padding:5px 10px}h3{margin:12px 0 4px;font-size:13px}' +
+  'ul{margin:0;padding-left:18px}.bad{color:#b3261e}.muted{color:#5f6368}' +
+  '.tile{border-top:1px solid #dadce0;padding:8px 0}</style>';
+
+// ---------------------------------------------------------------------------
+// organizer tools: board import
+// ---------------------------------------------------------------------------
+
+/** Open the import dialog. Nothing changes until a preview has been shown and confirmed. */
+function importBoard() {
+  SpreadsheetApp.getUi().showModalDialog(
+    HtmlService.createHtmlOutput(PAGE_STYLE + IMPORT_PAGE).setWidth(720).setHeight(580),
+    'Import board');
+}
+
+/** Describe what importing this text would do. Reads only. */
+function previewBoardImport(text) {
+  var plan = planBoardImport(text);
+  return {
+    errors: plan.errors, warnings: plan.warnings, changes: plan.changes,
+    conflicts: plan.conflicts, effects: plan.effects, stamp: plan.stamp
+  };
+}
+
+/**
+ * Replace Items with a previewed import.
+ *
+ * `stamp` comes from the preview. Everything is worked out again under the lock, and a stamp
+ * that no longer matches means the organizer confirmed something other than what would happen.
+ */
+function applyBoardImport(text, stamp, acceptConflicts) {
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    throw new Error('Nothing was changed. The sheet is busy recording a claim; try again.');
+  }
+  try {
+    var plan = planBoardImport(text);
+    if (plan.errors.length) throw new Error('Nothing was changed. ' + plan.errors.join(' '));
+    if (!stamp || plan.stamp !== stamp) {
+      throw new Error('Nothing was changed. The board or its claims are different from the ' +
+        'preview; preview the import again.');
+    }
+    if (!plan.changes.length) throw new Error('Nothing was changed. Items already matches.');
+    if (plan.conflicts.length && acceptConflicts !== true) {
+      throw new Error('Nothing was changed. Confirm the conflicts with Claims first.');
+    }
+    return replaceItemsLocked(plan, new Date());
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Parse, validate, and compare an import with the live sheet. Reads only. */
+function planBoardImport(text) {
+  var plan = {
+    errors: [], warnings: [], changes: [], conflicts: [], effects: [], stamp: '',
+    sheet: null, rows: [], usedRows: 0
+  };
+  var board = parseBoard(text, plan.errors);
+  var tiles = null;
+  if (board) {
+    var findings = [];
+    tiles = inspectItems(board, findings);
+    findings.forEach(function(f) {
+      (f.severity === FINDING_ERROR ? plan.errors : plan.warnings).push(
+        (f.row === '' ? '' : board.rowRef(f.row) + (f.field ? ', ' + f.field : '') + ': ') +
+        f.problem + ' ' + f.fix);
+    });
+    inspectImportText(board, plan.errors);
+  }
+
+  var problems = [];
+  var tables = inspectSchema(problems);
+  problems.forEach(function(f) {
+    if (f.severity === FINDING_ERROR && (f.sheet === SHEET_ITEMS || f.sheet === SHEET_CLAIMS)) {
+      plan.errors.push(f.sheet + (f.field ? ' ' + f.field : '') + ': ' + f.problem + ' ' + f.fix);
+    }
+  });
+  var items = tables[SHEET_ITEMS];
+  if (items) inspectImportTarget(items, plan.errors);
+  if (plan.errors.length) return plan;
+
+  plan.sheet = items.sheet;
+  plan.usedRows = items.values.length - 1;
+  plan.rows = itemRows(board);
+  // The request path has the last word, so a rule added there cannot be missed here.
+  try {
+    buildTileCatalog(plan.rows.map(function(row) {
+      return {
+        tileId: row[0], tileName: row[1], itemId: row[2], itemName: row[3],
+        points: row[4], required: row[5]
+      };
+    }));
+  } catch (err) {
+    plan.errors.push('The backend rejects this board: ' + (err && err.message || err));
+    return plan;
+  }
+
+  var current = itemRows(items);
+  plan.changes = diffBoards(current, plan.rows);
+  var claimFindings = [];
+  inspectClaims(tables[SHEET_CLAIMS], tiles, null, claimFindings);
+  claimFindings.forEach(function(f) {
+    if (f.severity === FINDING_ERROR) {
+      plan.conflicts.push('Claims row ' + f.row + ': ' + f.problem);
+    }
+  });
+  plan.effects = importEffects(current, plan.rows, tables[SHEET_CLAIMS]);
+  plan.stamp = JSON.stringify([items.values, plan.rows, plan.conflicts, plan.effects]);
+  return plan;
+}
+
+/** Text that Sheets would evaluate, or store without its first character, is refused. */
+function inspectImportText(board, errors) {
+  ['tile_id', 'tile_name', 'item_name', 'notes'].forEach(function(field) {
+    for (var r = 1; r < board.values.length; r++) {
+      var value = String(board.values[r][board.columns[field]] || '');
+      if (value && (FORMULA_PREFIX + "'").indexOf(value.charAt(0)) !== -1) {
+        errors.push(board.rowRef(r + 1) + ', ' + field + ": Text cannot start with =, +, -, @, or '.");
+      }
+    }
+  });
+}
+
+/** The import replaces whole rows, so it needs the standard columns and nothing beside them. */
+function inspectImportTarget(items, errors) {
+  var headers = SHEET_HEADERS[SHEET_ITEMS];
+  var actual = items.values[0].map(function(header) { return String(header).trim(); });
+  if (actual.slice(0, headers.length).join() !== headers.join()) {
+    errors.push('Items: the first columns must be ' + headers.join(', ') + '.');
+  }
+  var extra = items.values.some(function(row) {
+    return row.slice(headers.length).join('') !== '';
+  });
+  if (extra) {
+    errors.push('Items: there is data to the right of notes, which would no longer line up ' +
+      'with its row. Move it to another tab first.');
+  }
+}
+
+/** Rows in Items column order, with blanks and ids read the way readTiles reads them. */
+function itemRows(table) {
+  var c = table.columns;
+  var rows = [];
+  for (var r = 1; r < table.values.length; r++) {
+    var row = table.values[r];
+    if (row.join('') === '') continue;
+    var itemId = String(row[c.item_id]).trim();
+    rows.push([
+      String(row[c.tile_id] || '').trim(),
+      String(row[c.tile_name] || '').trim(),
+      /^\d+$/.test(itemId) ? parseInt(itemId, 10) : itemId,
+      String(row[c.item_name] || '').trim(),
+      numberOrOne(row[c.points]),
+      numberOrOne(row[c.required_count]),
+      String(row[c.notes] || '').trim()
+    ]);
+  }
+  return rows;
+}
+
+/**
+ * Parse CSV or JSON into the same shape inspectItems reads from the sheet, plus a rowRef that
+ * names a row the way the organizer sees it in their file. Returns null after a syntax error.
+ */
+function parseBoard(text, errors) {
+  var source = String(text == null ? '' : text).replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
+  if (!source.trim()) {
+    errors.push('There is nothing to import.');
+    return null;
+  }
+  var before = errors.length;
+  var board = /^\s*[{\[]/.test(source) ?
+    parseJsonBoard(source, errors) : parseCsvBoard(source, errors);
+  return errors.length === before ? board : null;
+}
+
+/** Each record sits at its own line number, so findings point at the line in the file. */
+function parseCsvBoard(text, errors) {
+  var records = parseCsv(text, errors);
+  if (!records) return null;
+  records = records.filter(function(record) { return record.cells.join('') !== ''; });
+  if (!records.length) {
+    errors.push('There is nothing to import.');
+    return null;
+  }
+  var headers = SHEET_HEADERS[SHEET_ITEMS];
+  var given = records[0].cells;
+  given.forEach(function(name, index) {
+    if (headers.indexOf(name) === -1) {
+      errors.push('line ' + records[0].line + ': Unknown column "' + name + '". Use: ' +
+        headers.join(', ') + '.');
+    } else if (given.indexOf(name) !== index) {
+      errors.push('line ' + records[0].line + ': The column ' + name + ' appears twice.');
+    }
+  });
+  headers.forEach(function(name) {
+    if (name !== 'notes' && given.indexOf(name) === -1) {
+      errors.push('line ' + records[0].line + ': The column ' + name + ' is missing.');
+    }
+  });
+
+  var values = [headers];
+  records.slice(1).forEach(function(record) {
+    if (record.cells.length !== given.length) {
+      errors.push('line ' + record.line + ': Expected ' + given.length + ' values and found ' +
+        record.cells.length + '. Put quotes around a value that contains a comma.');
+      return;
+    }
+    while (values.length < record.line - 1) values.push([]);
+    values.push(headers.map(function(name) {
+      var at = given.indexOf(name);
+      return at === -1 ? '' : record.cells[at];
+    }));
+  });
+  return {
+    values: values, columns: headerMap(headers), rowRef: function(row) { return 'line ' + row; }
+  };
+}
+
+/** Split CSV into trimmed cells, with quoted commas, line breaks, and doubled quotes. */
+function parseCsv(text, errors) {
+  var records = [];
+  var line = 1;
+  var record = { line: 1, cells: [] };
+  var cell = '';
+  var quoted = false; // inside quotes
+  var closed = false; // after the closing quote
+  var openedOn = 0;
+  for (var i = 0; i <= text.length; i++) {
+    var ch = i < text.length ? text.charAt(i) : '';
+    if (quoted) {
+      if (ch === '') {
+        errors.push('line ' + openedOn + ': A quoted value is never closed.');
+        return null;
+      }
+      if (ch === '"' && text.charAt(i + 1) === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        quoted = false;
+        closed = true;
+      } else {
+        if (ch === '\n') line++;
+        cell += ch;
+      }
+    } else if (ch === ',' || ch === '\n' || ch === '') {
+      record.cells.push(cell.trim());
+      cell = '';
+      closed = false;
+      if (ch !== ',') {
+        records.push(record);
+        record = { line: ++line, cells: [] };
+      }
+    } else if (ch === '"' && !closed && !cell.trim()) {
+      cell = '';
+      quoted = true;
+      openedOn = line;
+    } else if (ch === '"' || (closed && ch.trim())) {
+      errors.push('line ' + line + ': A quote is in the wrong place. Put quotes around the ' +
+        'whole value and double any quote inside it.');
+      return null;
+    } else if (!closed) {
+      cell += ch;
+    }
+  }
+  return records;
+}
+
+function parseJsonBoard(text, errors) {
+  var input;
+  try {
+    input = JSON.parse(text);
+  } catch (err) {
+    errors.push('The JSON cannot be read: ' + (err && err.message || err));
+    return null;
+  }
+  if (!input || !Array.isArray(input.tiles)) {
+    errors.push('The JSON must be an object with a "tiles" list.');
+    return null;
+  }
+  checkJson(input, 'JSON', { tiles: 'list' }, errors);
+
+  var values = [SHEET_HEADERS[SHEET_ITEMS]];
+  var paths = ['', ''];
+  input.tiles.forEach(function(tile, t) {
+    var tilePath = 'tiles[' + t + ']';
+    if (!checkJson(tile, tilePath, { tile_id: 'text', tile_name: 'text', points: 'number',
+      required_count: 'number', notes: 'text', items: 'list' }, errors)) return;
+    if (!Array.isArray(tile.items) || !tile.items.length) {
+      errors.push(tilePath + '.items: List at least one item.');
+      return;
+    }
+    tile.items.forEach(function(item, i) {
+      var itemPath = tilePath + '.items[' + i + ']';
+      if (!checkJson(item, itemPath,
+        { item_id: 'number', item_name: 'text', notes: 'text' }, errors)) return;
+      values.push([tile.tile_id, tile.tile_name, item.item_id, item.item_name, tile.points,
+        tile.required_count, item.notes == null ? tile.notes : item.notes
+      ].map(function(value) {
+        return value == null ? '' : typeof value === 'string' ? value.trim() : value;
+      }));
+      paths.push(itemPath);
+    });
+  });
+  return {
+    values: values, columns: headerMap(values[0]), rowRef: function(row) { return paths[row]; }
+  };
+}
+
+/** Check names and types. A misspelled name would otherwise quietly become a default. */
+function checkJson(object, path, fields, errors) {
+  if (!object || typeof object !== 'object' || Array.isArray(object)) {
+    errors.push(path + ': Expected an object.');
+    return false;
+  }
+  Object.keys(object).forEach(function(name) {
+    var kind = Object.prototype.hasOwnProperty.call(fields, name) ? fields[name] : null;
+    if (!kind) {
+      errors.push(path + ': Unknown name "' + name + '". Use: ' +
+        Object.keys(fields).join(', ') + '.');
+    } else if (kind === 'text' && typeof object[name] !== 'string') {
+      errors.push(path + '.' + name + ': Put the value in quotes.');
+    } else if (kind === 'number' && typeof object[name] !== 'number') {
+      errors.push(path + '.' + name + ': Enter a number without quotes.');
+    }
+  });
+  return true;
+}
+
+/** Added, removed, and changed tiles and options, one line each. Empty when nothing changes. */
+function diffBoards(before, after) {
+  if (JSON.stringify(before) === JSON.stringify(after)) return [];
+  var was = groupItemRows(before);
+  var next = groupItemRows(after);
+  var lines = [];
+  next.order.forEach(function(tile) {
+    var old = was.byId[tileMapKey(tile.id)];
+    if (!old) {
+      lines.push('Add ' + tileLabel(tile) + ', ' + tile.required + ' of ' + tile.items.length +
+        ', points ' + tile.points + ': ' + tile.items.map(itemLabel).join(', '));
+      return;
+    }
+    var changes = [];
+    [['tile_name', 'name'], ['points', 'points'], ['required_count', 'required']]
+      .forEach(function(field) {
+        if (old[field[1]] !== tile[field[1]]) {
+          changes.push(field[0] + ' ' + old[field[1]] + ' → ' + tile[field[1]]);
+        }
+      });
+    tile.items.forEach(function(item) {
+      var oldItem = findOption({ options: old.items }, item.id);
+      if (!oldItem) {
+        changes.push('add ' + itemLabel(item));
+      } else if (oldItem.name !== item.name) {
+        changes.push('rename ' + itemLabel(oldItem) + ' to ' + item.name);
+      }
+      if (oldItem && oldItem.notes !== item.notes) {
+        changes.push('new notes on ' + itemLabel(item));
+      }
+    });
+    old.items.forEach(function(item) {
+      if (!findOption({ options: tile.items }, item.id)) changes.push('remove ' + itemLabel(item));
+    });
+    if (changes.length) lines.push('Change ' + tileLabel(tile) + ': ' + changes.join('; '));
+  });
+  was.order.forEach(function(tile) {
+    if (!next.byId[tileMapKey(tile.id)]) {
+      lines.push('Remove ' + tileLabel(tile) + ': ' + tile.items.map(itemLabel).join(', '));
+    }
+  });
+  if (!lines.length) lines.push('Only the order or layout of the rows changes.');
+  return lines;
+}
+
+function groupItemRows(rows) {
+  var board = { order: [], byId: {} };
+  rows.forEach(function(row) {
+    var key = tileMapKey(row[0]);
+    var tile = board.byId[key];
+    if (!tile) {
+      tile = board.byId[key] = {
+        id: row[0], name: row[1], points: row[4], required: row[5], items: []
+      };
+      board.order.push(tile);
+    }
+    tile.items.push({ id: row[2], name: row[3], notes: row[6] });
+  });
+  return board;
+}
+
+function tileLabel(tile) {
+  return '"' + tile.id + '" (' + tile.name + ')';
+}
+
+function itemLabel(item) {
+  return item.name + ' (' + item.id + ')';
+}
+
+/** Teams whose recorded progress is worth something different on the new board. */
+function importEffects(before, after, claims) {
+  var was = groupItemRows(before);
+  var next = groupItemRows(after);
+  var progress = {};
+  var order = [];
+  for (var r = 1; r < claims.values.length; r++) {
+    var team = String(claims.values[r][claims.columns.team] || '').trim();
+    var tileId = String(claims.values[r][claims.columns.tile_id] || '').trim();
+    if (!team || !tileId || isNaN(parseInt(claims.values[r][claims.columns.item_id], 10))) continue;
+    var key = claimKey(team, tileId);
+    if (!progress[key]) {
+      progress[key] = { team: team, tileId: tileId, count: 0 };
+      order.push(progress[key]);
+    }
+    progress[key].count++;
+  }
+  var effects = [];
+  order.forEach(function(entry) {
+    var old = was.byId[tileMapKey(entry.tileId)];
+    var tile = next.byId[tileMapKey(entry.tileId)];
+    if (!old || !tile) return;
+    var wasDone = entry.count >= old.required;
+    var done = entry.count >= tile.required;
+    var where = entry.team + ', ' + tileLabel(tile) + ': ';
+    if (wasDone !== done) {
+      effects.push(where + (done ? 'becomes complete' : 'reopens') + ' at ' + entry.count + '/' +
+        tile.required + (done ? ' and earns ' + tile.points : ' and loses ' + old.points) +
+        ' points.');
+    } else if (done && old.points !== tile.points) {
+      effects.push(where + 'is worth ' + tile.points + ' points instead of ' + old.points + '.');
+    }
+  });
+  return effects;
+}
+
+/**
+ * Back up Items, write the new rows, and read them back. The caller holds the script lock.
+ *
+ * Old and new rows are covered by one write, so a claim reading Items at that moment never
+ * sees an empty board. Claims read Items before they wait for the lock, so the lock is then
+ * kept until every claim that saw the old board has given up; its retry reads the new one.
+ */
+function replaceItemsLocked(plan, now) {
+  var ss = SpreadsheetApp.getActiveSpreadsheet();
+  var sh = plan.sheet;
+  var width = SHEET_HEADERS[SHEET_ITEMS].length;
+  var height = Math.max(plan.rows.length, plan.usedRows);
+  // Before the backup, so that the backup covers every row being written.
+  if (height + 1 > sh.getMaxRows()) {
+    sh.insertRowsAfter(sh.getMaxRows(), height + 1 - sh.getMaxRows());
+  }
+  var backup = backupItems(ss, sh, now);
+
+  try {
+    try {
+      var values = plan.rows.map(function(row) { return row.slice(); });
+      while (values.length < height) values.push(['', '', '', '', '', '', '']);
+      // Text columns as text, or "007" becomes 7 and "1-2" becomes a date.
+      [1, 2, 4, 7].forEach(function(column) {
+        sh.getRange(2, column, height, 1).setNumberFormat('@');
+      });
+      var target = sh.getRange(2, 1, height, width);
+      target.setValues(values);
+      SpreadsheetApp.flush();
+
+      var stored = itemRows({
+        values: [SHEET_HEADERS[SHEET_ITEMS]].concat(target.getValues()),
+        columns: headerMap(SHEET_HEADERS[SHEET_ITEMS])
+      });
+      if (JSON.stringify(stored) !== JSON.stringify(plan.rows)) {
+        throw new Error('Sheets stored a value differently from the import.');
+      }
+      readTiles();
+    } catch (err) {
+      restoreItems(sh, backup, height + 1, width, err);
+    }
+  } finally {
+    Utilities.sleep(RESET_DRAIN_MS);
+  }
+  return 'Items now has ' + plan.rows.length + ' rows. The previous board is on the "' +
+    backup.name + '" tab. Run validateEvent() to check the event.';
+}
+
+function backupItems(ss, sh, now) {
+  var backup = { source: sh, copy: sh.copyTo(ss), name: '' };
+  try {
+    backup.name = SHEET_ITEMS + ' backup ' +
+      Utilities.formatDate(now, ss.getSpreadsheetTimeZone(), 'yyyy-MM-dd HH.mm.ss');
+    backup.copy.setName(backup.name);
+    SpreadsheetApp.flush();
+    verifyArchive(backup);
+  } catch (err) {
+    try {
+      ss.deleteSheet(backup.copy);
+    } catch (cleanupErr) {
+      console.error('could not remove an incomplete backup tab: ' + cleanupErr);
+    }
+    throw new Error('Nothing was changed. The backup failed: ' + (err && err.message || err));
+  }
+  return backup;
+}
+
+/** Put the backup back, formulas and formats included, then report the original failure. */
+function restoreItems(sh, backup, height, width, cause) {
+  var reason = cause && cause.message || cause;
+  try {
+    backup.copy.getRange(1, 1, height, width).copyTo(sh.getRange(1, 1, height, width));
+    SpreadsheetApp.flush();
+    verifyArchive(backup);
+  } catch (err) {
+    throw new Error('The import failed and Items could not be restored. Copy the rows back from ' +
+      'the "' + backup.name + '" tab. ' + reason);
+  }
+  throw new Error('The import failed and the previous board was restored. ' + reason);
+}
+
+var IMPORT_PAGE = `
+<div id="edit">
+  <p>Paste CSV or JSON, or choose a file. The import replaces every row in Items.</p>
+  <input type="file" id="file" accept=".csv,.json,.txt">
+  <textarea id="text" aria-label="Board as CSV or JSON"></textarea>
+  <button id="preview">Preview</button>
+</div>
+<div id="status" role="status"></div>
+<div id="report"></div>
+<div id="confirm" hidden>
+  <label id="accept" class="bad"><input type="checkbox" id="accepted">
+    Import anyway. The board and all claims stop working until those Claims rows are fixed.</label>
+  <p class="muted">This takes about ten seconds. Drops that land meanwhile are retried.</p>
+  <button id="apply">Replace Items</button><button id="back">Back</button>
+</div>
+<script>
+  var el = function(id) { return document.getElementById(id); };
+  var stamp = '';
+  function say(text, bad) {
+    el('status').textContent = text;
+    el('status').className = bad ? 'bad' : '';
+  }
+  function section(title, lines, bad) {
+    if (!lines.length) return;
+    var heading = document.createElement('h3');
+    heading.textContent = title;
+    if (bad) heading.className = 'bad';
+    var list = document.createElement('ul');
+    lines.forEach(function(line) {
+      var entry = document.createElement('li');
+      entry.textContent = line;
+      list.appendChild(entry);
+    });
+    el('report').append(heading, list);
+  }
+  function reset() {
+    stamp = '';
+    el('report').textContent = '';
+    el('edit').hidden = false;
+    el('confirm').hidden = true;
+    say('');
+  }
+  function fail(error) {
+    reset();
+    say(error.message, true);
+  }
+  function ready() {
+    el('apply').disabled = !el('accept').hidden && !el('accepted').checked;
+  }
+  el('text').oninput = reset;
+  el('accepted').onchange = ready;
+  el('back').onclick = reset;
+  el('file').onchange = function() {
+    if (!el('file').files.length) return;
+    var reader = new FileReader();
+    reader.onload = function() { reset(); el('text').value = reader.result; };
+    reader.readAsText(el('file').files[0]);
+  };
+  el('preview').onclick = function() {
+    reset();
+    say('Checking…');
+    el('preview').disabled = true;
+    google.script.run.withFailureHandler(function(error) {
+      el('preview').disabled = false;
+      fail(error);
+    }).withSuccessHandler(function(plan) {
+      el('preview').disabled = false;
+      if (plan.errors.length) {
+        say('Nothing was changed. Fix these and preview again.', true);
+        section('Errors', plan.errors, true);
+        return;
+      }
+      section('Warnings', plan.warnings);
+      if (!plan.changes.length) {
+        say('Items already matches this board.');
+        return;
+      }
+      say('Nothing has changed yet. Check the changes, then confirm.');
+      section('These claims conflict with the new board', plan.conflicts, true);
+      section('Recorded progress that changes', plan.effects);
+      section('Changes', plan.changes);
+      stamp = plan.stamp;
+      el('accept').hidden = !plan.conflicts.length;
+      el('accepted').checked = false;
+      el('edit').hidden = true;
+      el('confirm').hidden = false;
+      ready();
+    }).previewBoardImport(el('text').value);
+  };
+  el('apply').onclick = function() {
+    el('confirm').hidden = true;
+    say('Replacing Items…');
+    google.script.run.withFailureHandler(fail).withSuccessHandler(function(message) {
+      el('report').textContent = '';
+      say(message);
+    }).applyBoardImport(el('text').value, stamp, el('accepted').checked);
+  };
+</script>`;
+
+// ---------------------------------------------------------------------------
+// organizer tools: claim corrections
+//
+// The sidebar runs with the permission of whoever has the Sheet open, so it never needs or sees
+// admin_token. Its removals go through the same planUnclaim and unclaimLocked as the endpoint.
+// ---------------------------------------------------------------------------
+
+/** How many Audit rows the sidebar shows for one tile. */
+var AUDIT_HISTORY_LIMIT = 50;
+
+/** Open the corrections sidebar. */
+function correctClaims() {
+  SpreadsheetApp.getUi().showSidebar(
+    HtmlService.createHtmlOutput(PAGE_STYLE + CORRECTIONS_PAGE).setTitle('Correct claims'));
+}
+
+/** Every team's claimed tiles with their contributions. Rows that fail validation are included. */
+function listClaimedTiles() {
+  var values = textValues(sheet(SHEET_CLAIMS).getDataRange().getValues());
+  var columns = requireColumns(values[0], SHEET_CLAIMS,
+    ['team', 'tile_id', 'tile_name', 'item_id', 'item_name', 'rsn', 'claimed_at', 'source']);
+  var catalog = { byTileId: {} };
+  try {
+    catalog = readTiles();
+  } catch (err) {
+    // Items is broken; the claims can still be listed and corrected.
+  }
+  var groups = {};
+  var out = [];
+  for (var r = 1; r < values.length; r++) {
+    var row = values[r];
+    var team = String(row[columns.team]).trim();
+    var tileId = String(row[columns.tile_id]).trim();
+    if (!team || !tileId) continue;
+    var key = claimKey(team, tileId);
+    var group = groups[key];
+    if (!group) {
+      var tile = catalog.byTileId[tileMapKey(tileId)];
+      group = groups[key] = {
+        team: team, tileId: tileId, tileName: tile ? tile.name : String(row[columns.tile_name]),
+        progress: 0, required: tile ? tile.required : 0, items: []
+      };
+      out.push(group);
+    }
+    var itemId = parseInt(row[columns.item_id], 10);
+    if (!isNaN(itemId) && !findOption({ options: group.items }, itemId)) group.progress++;
+    group.items.push({
+      id: isNaN(itemId) ? null : itemId, name: String(row[columns.item_name]),
+      rsn: String(row[columns.rsn]), claimedAt: cellTime(row[columns.claimed_at]),
+      source: String(row[columns.source])
+    });
+  }
+  return out.sort(function(a, b) {
+    return a.team.localeCompare(b.team) || a.tileName.localeCompare(b.tileName);
+  });
+}
+
+/** The newest Audit rows naming this tile, for every team. The raw payload is left out. */
+function listTileAudit(tileId) {
+  var values = textValues(sheet(SHEET_AUDIT).getDataRange().getValues());
+  var columns = requireColumns(values[0], SHEET_AUDIT,
+    ['ts', 'rsn', 'item_id', 'result', 'notes', 'tile_id']);
+  var out = [];
+  for (var r = values.length - 1; r >= 1 && out.length < AUDIT_HISTORY_LIMIT; r--) {
+    if (String(values[r][columns.tile_id]).trim() !== String(tileId).trim()) continue;
+    out.push({
+      at: cellTime(values[r][columns.ts]), rsn: String(values[r][columns.rsn]),
+      itemId: String(values[r][columns.item_id]), result: String(values[r][columns.result]),
+      notes: String(values[r][columns.notes])
+    });
+  }
+  return out;
+}
+
+/** A cell as the sheet shows it: a date in its time zone, anything else as it is. */
+function cellTime(value) {
+  if (Object.prototype.toString.call(value) !== '[object Date]' || isNaN(value.getTime())) {
+    return String(value == null ? '' : value);
+  }
+  return Utilities.formatDate(value,
+    SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone(), 'yyyy-MM-dd HH:mm');
+}
+
+/** Remove one contributed item, after confirmation. */
+function removeClaimedItem(team, tileId, itemId) {
+  // A missing item id must never widen into the whole tile.
+  if (typeof itemId !== 'number' || Math.floor(itemId) !== itemId) {
+    throw new Error('Nothing was changed. Choose an item in the sidebar.');
+  }
+  return correctClaim(team, tileId, itemId);
+}
+
+/** Remove every contribution to a tile, after confirmation. */
+function reopenTile(team, tileId) {
+  return correctClaim(team, tileId, null);
+}
+
+function correctClaim(team, tileId, itemId) {
+  team = String(team || '').trim();
+  tileId = String(tileId || '').trim();
+  if (!team || !tileId) throw new Error('Nothing was changed. Choose a tile in the sidebar.');
+
+  var shown = describeUnclaim(planUnclaim(team, tileId, itemId));
+  // Before the lock: Apps Script drops locks while a dialog is open.
+  var ui = SpreadsheetApp.getUi();
+  var answer = ui.alert(itemId == null ? 'Reopen this tile?' : 'Remove this item?', shown.text,
+    ui.ButtonSet.YES_NO);
+  if (answer !== ui.Button.YES) return 'Nothing was changed.';
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    throw new Error('Nothing was changed. The sheet is busy recording a claim; try again.');
+  }
+  try {
+    var plan = planUnclaim(team, tileId, itemId);
+    if (describeUnclaim(plan).signature !== shown.signature) {
+      throw new Error('Nothing was changed. This tile changed while you were confirming; ' +
+        'check it and try again.');
+    }
+    var result = unclaimLocked(plan, 'EDITOR',
+      { action: 'editor_unclaim', team: team, tile_id: tileId, item_id: itemId });
+    return 'Removed ' + result.removed + (result.removed === 1 ? ' claim' : ' claims') +
+      '. ' + team + ' is now at ' + result.progress + '/' + (result.required || '?') +
+      ' on "' + tileId + '".';
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** The confirmation text, and a signature that changes if it would describe something else. */
+function describeUnclaim(plan) {
+  if (!plan.removing.length) {
+    throw new Error('Nothing was changed. This is no longer recorded in Claims.');
+  }
+  var cell = function(entry, name) { return String(entry.cells[plan.columns[name]]); };
+  var total = '/' + (plan.required || '?');
+  var text = 'Team: ' + plan.team + '\n' +
+    'Tile: ' + (plan.tile ? plan.tile.name : cell(plan.removing[0], 'tile_name')) +
+    ' (' + plan.tileId + ')\n' +
+    plan.removing.map(function(entry) {
+      return 'Remove: ' + cell(entry, 'item_name') + ' (' + cell(entry, 'item_id') + '), from ' +
+        cell(entry, 'rsn') + '\n';
+    }).join('') +
+    'Progress: ' + plan.before + total + ' → ' + plan.after + total + '\n\n';
+  if (!plan.tile) {
+    text += 'This tile could not be read from Items.';
+  } else if (plan.before >= plan.required && plan.after < plan.required) {
+    text += 'The tile reopens and the team loses its ' + plan.tile.points + ' points.';
+  } else {
+    text += 'The tile stays ' + (plan.after >= plan.required ? 'complete.' : 'open.');
+  }
+  text += ' What you remove can be claimed again.';
+  return {
+    text: text,
+    signature: JSON.stringify([text, plan.removing.map(function(entry) { return entry.cells; })])
+  };
+}
+
+var CORRECTIONS_PAGE = `
+<input type="search" id="find" placeholder="Team, tile, item, or player" aria-label="Find a claim">
+<button id="refresh">Refresh</button>
+<div id="status" role="status"></div>
+<div id="tiles"></div>
+<script>
+  var el = function(id) { return document.getElementById(id); };
+  var tiles = [];
+  function add(parent, tag, text, className) {
+    var node = document.createElement(tag);
+    node.textContent = text;
+    if (className) node.className = className;
+    parent.appendChild(node);
+    return node;
+  }
+  function say(text, bad) {
+    el('status').textContent = text;
+    el('status').className = bad ? 'bad' : '';
+  }
+  function busy(on) {
+    document.querySelectorAll('button').forEach(function(button) { button.disabled = on; });
+  }
+  function fail(error) {
+    busy(false);
+    say(error.message, true);
+  }
+  function load(message, bad) {
+    busy(true);
+    say(message || 'Loading…', bad);
+    google.script.run.withFailureHandler(fail).withSuccessHandler(function(found) {
+      tiles = found;
+      busy(false);
+      say(message || '', bad);
+      draw();
+    }).listClaimedTiles();
+  }
+  // Reload either way: a refused correction usually means the list is out of date.
+  function correct(name, args) {
+    busy(true);
+    say('Confirm in the dialog.');
+    var run = google.script.run.withFailureHandler(function(error) { load(error.message, true); })
+      .withSuccessHandler(function(message) { load(message); });
+    if (name === 'remove') run.removeClaimedItem(args[0], args[1], args[2]);
+    else run.reopenTile(args[0], args[1]);
+  }
+  function showAudit(tile, box) {
+    box.textContent = 'Loading…';
+    google.script.run.withFailureHandler(function(error) { box.textContent = error.message; })
+      .withSuccessHandler(function(rows) {
+        box.textContent = '';
+        add(box, 'h3', 'Audit for this tile, all teams, newest first');
+        if (!rows.length) add(box, 'div', 'No Audit rows.', 'muted');
+        rows.forEach(function(row) {
+          add(box, 'div', [row.at, row.rsn, row.result, row.itemId && 'item ' + row.itemId,
+            row.notes].filter(Boolean).join(' · '), 'muted');
+        });
+      }).listTileAudit(tile.tileId);
+  }
+  function matches(tile, words) {
+    var text = [tile.team, tile.tileId, tile.tileName].concat(tile.items.map(function(item) {
+      return item.id + ' ' + item.name + ' ' + item.rsn;
+    })).join(' ').toLowerCase();
+    return words.every(function(word) { return text.indexOf(word) !== -1; });
+  }
+  function draw() {
+    var words = el('find').value.toLowerCase().split(/ +/).filter(Boolean);
+    var shown = tiles.filter(function(tile) { return matches(tile, words); });
+    el('tiles').textContent = '';
+    if (!shown.length) add(el('tiles'), 'p', tiles.length ? 'No matching claims.' : 'No claims yet.');
+    shown.forEach(function(tile) {
+      var box = add(el('tiles'), 'div', '', 'tile');
+      add(box, 'h3', tile.team + ': ' + tile.tileName + ' (' + tile.tileId + ')');
+      add(box, 'div', tile.required ? tile.progress + '/' + tile.required +
+        (tile.progress >= tile.required ? ', complete' : ', open') :
+        'This tile could not be read from Items.', tile.required ? 'muted' : 'bad');
+      tile.items.forEach(function(item) {
+        add(box, 'div', item.name + ' (' + (item.id === null ? 'no item id' : item.id) +
+          '), ' + item.rsn);
+        add(box, 'div', [item.claimedAt, item.source].filter(Boolean).join(' · '), 'muted');
+        if (item.id === null) return;
+        add(box, 'button', 'Remove item').onclick = function() {
+          correct('remove', [tile.team, tile.tileId, item.id]);
+        };
+      });
+      var actions = add(box, 'div', '');
+      add(actions, 'button', 'Reopen tile').onclick = function() {
+        correct('reopen', [tile.team, tile.tileId]);
+      };
+      var audit = add(actions, 'button', 'Audit history');
+      var rows = add(box, 'div', '');
+      audit.onclick = function() { showAudit(tile, rows); };
+    });
+  }
+  el('find').oninput = draw;
+  el('refresh').onclick = function() { load(); };
+  load();
+</script>`;
 
 // ---------------------------------------------------------------------------
 // one-time setup

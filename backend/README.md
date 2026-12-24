@@ -30,6 +30,8 @@ and the final `claimed` contribution.
    For 3-of-5, create five option rows under one tile id and repeat `3` in
    `required_count` on all five.
 
+   To load a whole board from a file instead, see [Importing a board](#importing-a-board).
+
    `item_id` must be the canonical OSRS id from the wiki or
    `https://prices.runescape.wiki/api/v1/osrs/mapping`. An item id may appear only once;
    ambiguous rows or inconsistent names/points/required counts make board and claim requests
@@ -96,6 +98,105 @@ An **error** makes requests fail or gives wrong results. A **warning** does not 
 deserves a look. The function writes only to the `Validation` tab and never puts a token or webhook
 URL there. It cannot check the deployment itself, which is what the smoke tests are for.
 
+## Importing a board
+
+Instead of typing `Items` by hand, load the whole board from CSV or JSON. Reload the spreadsheet
+after pasting `Code.gs`, then choose **Bingo → Import board…**. You can also run `importBoard` from
+the Apps Script editor. Paste the text or choose a file, press **Preview**, check the result, and
+press **Replace Items**.
+
+The first run may ask you to approve a new permission, to show a dialog in the spreadsheet. When you
+update an existing sheet, approve it **before** you deploy the new version, or the web app can stop
+answering until you do.
+
+An import replaces every row in `Items`. It is not a merge: a tile that is not in the file is removed.
+
+**CSV** uses the `Items` columns, in any order. `notes` may be left out. Put quotes around a value
+that contains a comma, and double any quote inside it.
+
+```csv
+tile_id,tile_name,item_id,item_name,points,required_count,notes
+007,Abyssal whip,4151,Abyssal whip,1,1,
+26807,Abyssal dye,26807,Abyssal green dye,3,2,"Any two colors, no repeats"
+26807,Abyssal dye,26809,Abyssal blue dye,3,2,"Any two colors, no repeats"
+26807,Abyssal dye,26811,Abyssal red dye,3,2,"Any two colors, no repeats"
+```
+
+**JSON** lists each tile once with its items. `tile_id` must be in quotes. `notes` on a tile applies
+to every item that has none of its own.
+
+```json
+{
+  "tiles": [
+    {
+      "tile_id": "007",
+      "tile_name": "Abyssal whip",
+      "items": [{ "item_id": 4151, "item_name": "Abyssal whip" }]
+    },
+    {
+      "tile_id": "26807",
+      "tile_name": "Abyssal dye",
+      "points": 3,
+      "required_count": 2,
+      "notes": "Any two colors, no repeats",
+      "items": [
+        { "item_id": 26807, "item_name": "Abyssal green dye" },
+        { "item_id": 26809, "item_name": "Abyssal blue dye" },
+        { "item_id": 26811, "item_name": "Abyssal red dye" }
+      ]
+    }
+  ]
+}
+```
+
+In both formats, `points` and `required_count` are 1 when blank or left out. The rules are the same
+as for typing into `Items`, and every problem is listed with its line or path, such as `line 5` or
+`tiles[1].items[0]`. Text cannot start with `=`, `+`, `-`, `@`, or `'`, because Sheets would run it as
+a formula or drop the character. Item ids and names are not looked up online, so check them yourself.
+
+The preview shows:
+
+- Tiles and options that are added, removed, or changed.
+- Teams whose tile becomes complete, reopens, or changes in points.
+- **Conflicts:** `Claims` rows whose tile or item is not on the new board. The board and all claims
+  stop working while such rows exist, so you have to tick a box to continue. An import never changes
+  `Claims`; see [Repairing invalid Claims rows](#repairing-invalid-claims-rows).
+
+**Replace Items** first copies the tab to one named like `Items backup 2026-01-20 12.00.00` and
+checks the copy. If writing the new rows fails, the old board is put back. If `Items` or the affected
+claims changed after the preview, nothing is written and you are asked to preview again. The import
+takes about ten seconds because it waits for claims that read the old board; the plugin retries drops
+that land meanwhile. To undo an import, copy the rows back from the backup tab. Delete backup tabs you
+no longer need.
+
+Cell formats are kept, and the text columns are set to plain text. `Items` must have the standard
+columns in order, with nothing to the right of `notes`.
+
+## Correcting claims
+
+Choose **Bingo → Correct claims…** in the spreadsheet, or run `correctClaims` from the Apps Script
+editor. A sidebar lists every tile a team has contributed to. Search by team, tile, item, or player.
+
+- **Remove item** takes away one contributed item.
+- **Reopen tile** removes every contribution that team made to the tile.
+- **Audit history** shows the newest 50 `Audit` rows for the tile, for all teams.
+
+Both removals first show the team, tile, items, and the progress before and after, and do nothing
+unless you answer **Yes**. If the tile changed while you were deciding, such as a new drop landing,
+nothing is removed and you are asked to look again. Players see the correction on their next refresh.
+
+A correction changes only that team's rows for that tile in `Claims`, and adds an `Audit` row with
+`EDITOR` as the player and `unclaimed` as the result. It works while other `Claims` rows are invalid.
+The sidebar uses your access to the spreadsheet and does not need `admin_token`. Anyone who can edit
+the spreadsheet can use it.
+
+It cannot add a claim or send a missed announcement again. The backend never posts to Discord; only a
+player's client does, because only it can take the screenshot.
+
+The first run may ask you to approve the same permission as [an import](#importing-a-board). To
+correct claims without the spreadsheet open, use the admin undo requests under
+[Smoke tests](#smoke-tests), which follow the same rules but do not ask for confirmation.
+
 ## Starting a new event
 
 To reuse a sheet, run `startNewEvent` from the Apps Script editor once the old event is over. A
@@ -132,7 +233,8 @@ the tokens each time.
 4. Send players the new `token` from `Config`. The `/exec` URL is the same and you do not need to
    deploy again.
 
-Both functions work only from the Apps Script editor. The web app cannot reach them.
+These functions work only from the Apps Script editor or the spreadsheet's **Bingo** menu. The web app
+cannot reach them.
 
 ## Event identity and versions
 
@@ -182,7 +284,7 @@ sheet and the Discord post show it in the spreadsheet's time zone.
 send a false one, so a late claim needs a person to look at it. Every accepted one has the reported
 time in the `late_drop_at` column of `Claims`, `LATE CLAIM` in its `Audit` row, and a line in the
 `validateEvent` report. The Discord post is labelled too, but its screenshot was taken when the claim
-arrived. The plugin saves a picture at the drop on the player's computer; ask for that, and use `unclaim` for a row that should not count.
+arrived. The plugin saves a picture at the drop on the player's computer; ask for that, and use [**Bingo → Correct claims…**](#correcting-claims) for a row that should not count.
 
 While the event is open the reported time is ignored, so a wrong clock cannot cost anyone a drop. A
 `Claims` tab without the `late_drop_at` column refuses late claims with an error the client retries;
@@ -351,6 +453,9 @@ curl -sL -X POST "$URL" -H 'Content-Type: application/json' -d '{"token":"'"$TOK
 After completion, green dye is a tile-complete duplicate. The `Claims` tab should contain
 exactly two rows for this team/tile.
 
+The next two requests are the advanced alternative to
+[correcting claims](#correcting-claims) in the spreadsheet.
+
 Admin undo just blue dye (expect progress 1/2), then re-check the board:
 
 ```bash
@@ -370,7 +475,7 @@ curl -sL -X POST "$URL" -H 'Content-Type: application/json' \
 For every existing sheet using the original one-item schema:
 
 1. Paste the new `Code.gs` and save.
-2. Run `upgradeGroupedTiles` once. It adds and backfills tile/threshold columns without
+2. Run `upgradeGroupedTiles` once and approve any permission prompt. It adds and backfills tile/threshold columns without
    deleting rows. Existing items use `required_count=1`; existing claims are marked complete.
 3. Confirm the `Attempts` tab now exists; `upgradeGroupedTiles` creates it. Until it does,
    the backend still decides claims correctly but terminal rejections are not replayed, so a
@@ -429,8 +534,9 @@ fail. Repair it one of two ways:
 
 - Restore the missing tile or option in `Items`, if the row is legitimate and `Items` is what
   changed. This is usually right when you renamed or reorganized tiles mid-event.
-- Remove the contribution with an admin `unclaim` (see the smoke tests above), which works
-  even while other rows fail validation and is the supported way to delete an orphan.
+- Remove the contribution with [**Bingo → Correct claims…**](#correcting-claims) or an admin
+  `unclaim` (see the smoke tests above). Both work even while other rows fail validation and are the
+  supported way to delete an orphan.
 
 The `Leaderboard` tab shows the same check in **Claims integrity** next to the team table, so
 you can spot the problem without reading an error response. Players see the reason in the

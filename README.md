@@ -36,7 +36,8 @@ isn't detected, and a troubleshooting table. The summary below is the short vers
 ### 1. The board
 
 Follow [`backend/README.md`](backend/README.md): create a Sheet, paste
-[`backend/Code.gs`](backend/Code.gs), run `setupSheet`, fill in the `Items` and `Teams` tabs,
+[`backend/Code.gs`](backend/Code.gs), run `setupSheet`, fill in the `Items` and `Teams` tabs
+(or [import the board](backend/README.md#importing-a-board) from CSV or JSON),
 run `validateEvent` to check them, and deploy as a web app. Keep the `/exec` URL and the
 `token`. The generated `Leaderboard` tab shows each team's completed count, earned points, remaining tiles, remaining points, and a
 tile-by-team progress matrix; it is a derived view and never decides whether a contribution
@@ -359,7 +360,8 @@ participant. The mitigations are visibility and reversibility:
 - `Audit` stores only allowlisted operational fields; tokens and webhook URLs are redacted.
 - Request strings are stored as text. A loot source, claim id, item name, or RSN starting
   with `=`, `+`, `-`, or `@` cannot run as a formula in the organizer's spreadsheet.
-- `admin_token` is organizer-only and enables item-level or whole-tile unclaim.
+- `admin_token` is organizer-only and enables item-level or whole-tile unclaim. Organizers can make
+  the same [corrections](backend/README.md#correcting-claims) from the spreadsheet without it.
 - The backend makes no outbound requests.
   [Webhook storage](SECURITY.md#credential-boundaries).
 
